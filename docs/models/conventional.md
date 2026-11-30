@@ -7,13 +7,17 @@ crystallographic pair shells.
 
 Each shell stores:
 
-- a fractional pair vector;
-- pair species;
+- a fractional pair vector $\mathbf{u}$;
+- pair species (ordered channel $\alpha\rightarrow\beta$);
 - multiplicity;
-- effective multiplicity;
-- approximate Miller indices;
-- reduced crystallographic direction;
+- effective multiplicity (neighbours per centre atom, occupancy-weighted);
+- the reciprocal-lattice direction $(hkl)$ parallel to the pair vector,
+  $\mathbf{h}=\mathbf{G}\mathbf{u}$ reduced to integers (`shell_recip_hkl`),
+  used for contrast factors and direction grouping;
 - ordered and unordered pair identifiers.
+
+See [Model equations](../equations.md#notation) for the difference between
+the direct direction $[uvw]$ and $(hkl)$.
 
 Real-space distances are recalculated from fractional vectors when the lattice
 changes. Shells therefore do not need to be regenerated during every lattice
@@ -45,8 +49,11 @@ G(r)=
 s\,4\pi\rho_0r[g(r)-1].
 $$
 
-An analytical shape envelope may modify both the peak contribution and the
-negative baseline.
+A spherical envelope multiplies the whole bracket,
+$G=s\,4\pi\rho_0 r\,\gamma(r)[g(r)-1]$. A direction-dependent envelope
+(cylinder/disk) multiplies every shell by its own $\gamma_s$ and replaces the
+$-1$ by the matching smooth baseline $\bar\gamma(r)$:
+$G=s\,4\pi\rho_0 r[g(r)-\bar\gamma(r)]$.
 
 ## Supported corrections
 

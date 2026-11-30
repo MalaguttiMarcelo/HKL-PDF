@@ -15,6 +15,13 @@ from pdf_fitting.models.crystallite_shapes import (
     shape_dimension_lengths,
 )
 
+from .atom_style import (
+    COLOR_RANDOM,
+    atom_colors,
+    atom_diameters,
+    element_counts,
+)
+
 
 _ATOM_COLORS = {
     "H": (1.00, 1.00, 1.00, 1.00),
@@ -83,9 +90,20 @@ class FiniteCrystallitePreview(QtWidgets.QWidget):
             azimuth=35.0,
         )
 
+        # Shaded spheres sized in Å (scene scaling), as in the unit-cell
+        # viewer.
         self.atom_markers = visuals.Markers(
-            parent=self.view.scene
+            parent=self.view.scene,
+            spherical=True,
+            scaling="scene",
+            light_ambient=0.6,
         )
+
+        self._atom_color_mode = COLOR_RANDOM
+        self._atom_size_scale = 1.0
+        self._atom_style_cache_key = None
+        self._atom_style_cache = None
+        self.last_element_counts = {}
 
         self.layer_origin_markers = visuals.Markers(
             parent=self.view.scene
@@ -173,6 +191,58 @@ class FiniteCrystallitePreview(QtWidgets.QWidget):
         self._last_shape_vertices = np.zeros(
             (0, 3),
             dtype=np.float32,
+        )
+        self._last_shape_faces = None
+        self._has_shape_axes = False
+
+    # -----------------------------------------------------------------
+    # Atom style and fast display toggles
+    # -----------------------------------------------------------------
+
+    def set_atom_color_mode(
+        self,
+        mode: str,
+    ) -> None:
+        self._atom_color_mode = str(mode or COLOR_RANDOM)
+        self._atom_style_cache_key = None
+
+    def set_atom_size_scale(
+        self,
+        scale: float,
+    ) -> None:
+        self._atom_size_scale = max(0.05, float(scale))
+        self._atom_style_cache_key = None
+
+    def set_display(
+        self,
+        *,
+        show_atoms: bool,
+        show_shape_surface: bool,
+        show_shape_axes: bool,
+        shape_opacity: float,
+    ) -> None:
+        """
+        Show / hide drawn items without rebuilding anything (instant).
+        """
+        self.atom_markers.visible = bool(show_atoms)
+        self.shape_axis_lines.visible = bool(show_shape_axes) and self._has_shape_axes
+        self._set_shape_opacity(shape_opacity)
+        self.shape_surface.visible = bool(show_shape_surface) and self._last_shape_vertices.shape[0] > 0
+        self.canvas.update()
+
+    def _set_shape_opacity(
+        self,
+        opacity: float,
+    ) -> None:
+        faces = getattr(self, "_last_shape_faces", None)
+        if faces is None or self._last_shape_vertices.shape[0] == 0:
+            return
+        alpha = max(0.02, min(0.90, float(opacity)))
+        color = np.asarray([0.15, 0.45, 0.95, alpha], dtype=np.float32)
+        self.shape_surface.set_data(
+            vertices=self._last_shape_vertices,
+            faces=faces,
+            face_colors=np.tile(color, (faces.shape[0], 1)),
         )
 
     def set_parent_unit_cell_visible(
@@ -317,9 +387,10 @@ class FiniteCrystallitePreview(QtWidgets.QWidget):
             alpha=True
         )
 
-        from imageio.v3 import imwrite
+        # vispy's own PNG writer (imageio is not a dependency).
+        from vispy.io import write_png
 
-        imwrite(
+        write_png(
             filename,
             image,
         )
@@ -489,24 +560,40 @@ class FiniteCrystallitePreview(QtWidgets.QWidget):
         visible: bool,
     ) -> None:
         if (
-            not visible
-            or coordinates.ndim != 2
+            coordinates.ndim != 2
             or coordinates.shape[1] != 3
             or coordinates.shape[0] == 0
         ):
             self.atom_markers.set_data(
                 np.zeros((0, 3), dtype=np.float32)
             )
+            self.last_element_counts = {}
+            self.atom_markers.visible = bool(visible)
             return
 
-        if colors is None:
-            face_colors = np.asarray(
-                [
-                    color_for_element(element)
-                    for element in elements
-                ],
-                dtype=np.float32,
+        # Element colours (viewer palette). Mixed / partial sites follow the
+        # colour mode: one random realization, blended or majority colour.
+        key = (
+            id(elements),
+            len(elements),
+            self._atom_color_mode,
+            self._atom_size_scale,
+        )
+        if key != self._atom_style_cache_key:
+            element_rgba, keep, realized = atom_colors(
+                elements,
+                mode=self._atom_color_mode,
             )
+            sizes = atom_diameters(realized, scale=self._atom_size_scale)
+            self._atom_style_cache = (element_rgba, keep, realized, sizes)
+            self._atom_style_cache_key = key
+            self.last_element_counts = element_counts(
+                [e for e, k in zip(realized, keep) if k]
+            )
+        element_rgba, keep, realized, sizes = self._atom_style_cache
+
+        if colors is None:
+            face_colors = element_rgba
         else:
             face_colors = np.asarray(
                 colors,
@@ -539,14 +626,22 @@ class FiniteCrystallitePreview(QtWidgets.QWidget):
                     [face_colors, alpha]
                 )
 
+        if keep.shape[0] == coordinates.shape[0] and not np.all(keep):
+            coordinates = coordinates[keep]
+            face_colors = np.asarray(face_colors)[keep]
+            sizes_drawn = sizes[keep]
+        else:
+            sizes_drawn = sizes
+
         self.atom_markers.set_data(
             coordinates,
             face_color=face_colors,
-            edge_color=(0.04, 0.04, 0.04, 1.0),
-            size=10.0,
+            edge_color=(0.0, 0.0, 0.0, 0.0),
+            size=sizes_drawn,
             symbol="disc",
-            edge_width=0.8,
+            edge_width=0.0,
         )
+        self.atom_markers.visible = bool(visible)
 
     def _draw_layer_origins(
         self,
@@ -622,12 +717,8 @@ class FiniteCrystallitePreview(QtWidgets.QWidget):
             or positions.shape[0] == 0
             or not labels
         ):
+            # Only hide: this VisPy version rejects an empty position array.
             self.layer_label_visual.visible = False
-            self.layer_label_visual.text = []
-            self.layer_label_visual.pos = np.zeros(
-                (0, 3),
-                dtype=np.float32,
-            )
             self.canvas.update()
             return
 
@@ -953,9 +1044,7 @@ class FiniteCrystallitePreview(QtWidgets.QWidget):
         shape_spec: CrystalliteShapeSpec,
         visible: bool,
     ) -> None:
-        if not visible:
-            self.shape_axis_lines.visible = False
-            return
+        self._has_shape_axes = True
 
         (
             _,
@@ -1008,7 +1097,7 @@ class FiniteCrystallitePreview(QtWidgets.QWidget):
             connect="segments",
         )
 
-        self.shape_axis_lines.visible = True
+        self.shape_axis_lines.visible = bool(visible)
 
     def _draw_shape_surface(
         self,
@@ -1019,15 +1108,6 @@ class FiniteCrystallitePreview(QtWidgets.QWidget):
         visible: bool,
         opacity: float,
     ) -> None:
-        if not visible:
-            self.shape_surface.visible = False
-
-            self._last_shape_vertices = np.zeros(
-                (0, 3),
-                dtype=np.float32,
-            )
-            return
-
         (
             shape_type,
             e1,
@@ -1091,6 +1171,17 @@ class FiniteCrystallitePreview(QtWidgets.QWidget):
                 half_height=half_3,
             )
 
+        # The envelope vertices are kept even when the surface is hidden,
+        # so that fit_scene() always frames the whole crystallite.
+        self._last_shape_vertices = np.asarray(
+            vertices,
+            dtype=np.float32,
+        )
+        self._last_shape_faces = np.asarray(
+            faces,
+            dtype=np.uint32,
+        )
+
         alpha = max(
             0.02,
             min(0.90, float(opacity)),
@@ -1118,8 +1209,7 @@ class FiniteCrystallitePreview(QtWidgets.QWidget):
             cull_face=False,
         )
 
-        self.shape_surface.visible = True
-        self._last_shape_vertices = vertices
+        self.shape_surface.visible = bool(visible)
 
     @staticmethod
     def _ellipsoid_mesh(
@@ -1310,7 +1400,20 @@ class FiniteCrystallitePreview(QtWidgets.QWidget):
             np.asarray(faces, dtype=np.uint32),
         )
 
-    def fit_scene(self) -> None:
+    def fit_scene(
+        self,
+        margin: float = 1.15,
+    ) -> None:
+        """
+        Center the camera on everything drawn and zoom out so the whole
+        crystallite (atoms, layer origins and shape envelope) is visible.
+
+        VisPy's TurntableCamera zooms through ``scale_factor`` (the visible
+        extent along the shorter canvas side). In orthographic mode
+        (fov = 0) ``distance`` has no effect at all, so the fit must set
+        ``scale_factor``; ``distance`` is reset to None so perspective mode
+        derives the matching distance from the same scale factor.
+        """
         all_points = []
 
         for points in (
@@ -1345,18 +1448,34 @@ class FiniteCrystallitePreview(QtWidgets.QWidget):
             lower + upper
         )
 
-        extent = max(
+        # Bounding-sphere radius: the view must contain the object for any
+        # camera orientation, not only the current one.
+        radius = max(
             float(
                 np.max(
-                    upper - lower
+                    np.linalg.norm(
+                        points - center[None, :],
+                        axis=1,
+                    )
                 )
             ),
-            5.0,
+            2.5,
         )
 
-        self.view.camera.center = center
-        self.view.camera.distance = (
-            2.2 * extent + 10.0
+        camera = self.view.camera
+
+        # Perspective projection enlarges the near half of the object, so
+        # give it a little more room than the orthographic view.
+        if float(camera.fov) > 0.0:
+            margin = float(margin) * 1.25
+
+        camera.center = tuple(
+            float(value)
+            for value in center
+        )
+        camera.distance = None
+        camera.scale_factor = (
+            2.0 * radius * float(margin)
         )
 
         self.canvas.update()

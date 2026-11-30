@@ -84,6 +84,25 @@ class StreamingStackingBulkModel:
             )
         )
 
+        from pdf_fitting.models.layer_cell import (
+            install_parameter_mapping,
+            prepare_stacking_source,
+        )
+
+        (
+            source_structure,
+            reference_parameters,
+            self.layer_cell_info,
+        ) = prepare_stacking_source(
+            source_structure,
+            stack_spec.normalized(),
+            reference_parameters,
+        )
+        install_parameter_mapping(
+            self,
+            self.layer_cell_info,
+        )
+
         self.source_structure = (
             source_structure
         )

@@ -51,6 +51,12 @@ def _as_bool(
 
     return bool(default)
 
+def _normalize_layer_cell(value) -> Dict[str, Any]:
+    from pdf_fitting.models.layer_cell import normalize_layer_cell
+
+    return normalize_layer_cell(value)
+
+
 def _decode_structured_ini_value(
     value: Any,
     default,
@@ -143,6 +149,10 @@ class SequenceLayer:
 
     stack_coordinate: float = 0.0
     normal_delta: float = 0.0
+
+    # Label of a LayerTypeDefinition in LayerStackSpec.layer_types.
+    # "" means the whole source structure (the historical behavior).
+    layer_type: str = ""
 
     def normal_offset(
         self,
@@ -252,6 +262,97 @@ class SequenceLayer:
             ),
             stack_coordinate=stack_coordinate,
             normal_delta=normal_delta,
+            layer_type=str(
+                values.get(
+                    "layer_type",
+                    "",
+                )
+                or ""
+            ).strip(),
+        )
+
+
+@dataclass
+class LayerTypeDefinition:
+    """
+    One chemically/structurally distinct layer, picked from the source
+    structure.
+
+    The source structure (the full CIF, with its c axis, labels and ADPs)
+    is never cut. A layer type is the list of source-site indices that
+    make up one layer. Sequence rows and stochastic states refer to a
+    layer type by its label; the empty label means the whole structure.
+    """
+
+    uid: str = field(
+        default_factory=_new_uid
+    )
+
+    label: str = "L1"
+
+    site_indices: List[int] = field(
+        default_factory=list
+    )
+
+    description: str = ""
+
+    def to_dict(
+        self,
+    ) -> Dict[str, Any]:
+        return {
+            "uid": str(self.uid),
+            "label": str(self.label),
+            "site_indices": [
+                int(index)
+                for index in self.site_indices
+            ],
+            "description": str(self.description),
+        }
+
+    @classmethod
+    def from_dict(
+        cls,
+        values: Mapping[str, Any] | None,
+        *,
+        default_label: str = "L1",
+    ) -> "LayerTypeDefinition":
+        values = dict(
+            values
+            or {}
+        )
+
+        raw_indices = values.get(
+            "site_indices",
+            [],
+        )
+
+        if isinstance(raw_indices, str):
+            raw_indices = _decode_structured_ini_value(
+                raw_indices,
+                [],
+            )
+
+        indices = sorted(
+            {
+                int(index)
+                for index in (raw_indices or [])
+            }
+        )
+
+        return cls(
+            uid=str(
+                values.get("uid", "")
+                or _new_uid()
+            ),
+            label=str(
+                values.get("label", default_label)
+                or default_label
+            ).strip(),
+            site_indices=indices,
+            description=str(
+                values.get("description", "")
+                or ""
+            ),
         )
 
 
@@ -358,6 +459,9 @@ class StackingMarkovState:
     dv: float = 0.0
     h: float = 3.8
 
+    # Layer type of a layer in this state ("" = whole source structure).
+    layer_type: str = ""
+
     def to_dict(
         self,
     ) -> Dict[str, Any]:
@@ -413,7 +517,14 @@ class StackingMarkovState:
                 ),
                 _EPSILON,
             ),
-        ) 
+            layer_type=str(
+                values.get(
+                    "layer_type",
+                    "",
+                )
+                or ""
+            ).strip(),
+        )
 
 @dataclass
 class LayerStackSpec:
@@ -474,6 +585,21 @@ class LayerStackSpec:
     state_b_dv: float = 0.0
     state_b_h: float = 3.8
 
+    # Layer types of A-state and B-state layers ("" = whole structure).
+    state_a_layer_type: str = ""
+    state_b_layer_type: str = ""
+
+    # ---------------------------------------------------------
+    # Layer types picked from the source structure.
+    #
+    # Empty list: every layer is the whole source structure.
+    # ---------------------------------------------------------
+    layer_types: List[
+        LayerTypeDefinition
+    ] = field(
+        default_factory=list
+    )
+
     # ---------------------------------------------------------
     # Generic arbitrary-state Markov stacking.
     #
@@ -505,6 +631,20 @@ class LayerStackSpec:
     )
 
     markov_start_state: int = 0
+
+    # DIFFaX / TOPAS-style definition (layers, transitions with probability
+    # and dx/dy/h expressions, grid variables). When present it defines the
+    # generic Markov states (one per transition), see diffax_stacking.py.
+    diffax: Dict[str, Any] = field(
+        default_factory=dict
+    )
+
+    # Orthogonal layer cell (see layer_cell.py). Empty: stack the source
+    # structure itself. The CIF is never modified; the cell is rebuilt from
+    # the source structure by every stacking backend.
+    layer_cell: Dict[str, Any] = field(
+        default_factory=dict
+    )
 
     definition_mode: str = "repeating_motif"
 
@@ -579,6 +719,8 @@ class LayerStackSpec:
             "correlated_ab": "correlated_ab_disorder",
             "stochastic_ab": "correlated_ab_disorder",
             "generic_markov": "generic_markov",
+            "diffax": "generic_markov",
+            "topas": "generic_markov",
             "markov_n_state": "generic_markov",
             "multistate_markov": "generic_markov",
             "stochastic_multistate": "generic_markov",
@@ -799,11 +941,23 @@ class LayerStackSpec:
                     normal_delta=float(
                         source.normal_delta
                     ),
+                    layer_type=str(
+                        getattr(
+                            source,
+                            "layer_type",
+                            "",
+                        )
+                        or ""
+                    ).strip(),
                 )
             )
 
         if not sequence:
             sequence = default_a_sequence()
+
+        layer_types = normalize_layer_types(
+            self.layer_types
+        )
 
         repeat_period = float(
             self.repeat_period
@@ -848,9 +1002,27 @@ class LayerStackSpec:
 
         markov_states = []
 
+        # A DIFFaX definition owns the states (one per transition). The
+        # matrix is kept when it fits (grid candidates install their own).
+        diffax_definition = {}
+        diffax_compiled = None
+        if self.diffax:
+            from pdf_fitting.models.diffax_stacking import DiffaxModel
+
+            diffax_model = DiffaxModel.from_any(self.diffax)
+            if diffax_model is not None and not diffax_model.validate():
+                model = "generic_markov"
+                diffax_definition = diffax_model.to_dict()
+                diffax_compiled = diffax_model.compile()
+
+        source_markov_states = (
+            diffax_compiled["markov_states"]
+            if diffax_compiled is not None
+            else (self.markov_states or [])
+        )
+
         for state_index, raw_state in enumerate(
-            self.markov_states
-            or []
+            source_markov_states
         ):
             if isinstance(
                 raw_state,
@@ -885,6 +1057,14 @@ class LayerStackSpec:
                         ),
                         _EPSILON,
                     ),
+                    layer_type=str(
+                        getattr(
+                            state,
+                            "layer_type",
+                            "",
+                        )
+                        or ""
+                    ).strip(),
                 )
             )
 
@@ -905,6 +1085,17 @@ class LayerStackSpec:
             self.markov_transition_matrix,
             dtype=float,
         )
+
+        if diffax_compiled is not None:
+            compiled_matrix = np.asarray(
+                diffax_compiled["markov_transition_matrix"],
+                dtype=float,
+            )
+            if (
+                raw_markov_matrix.shape != compiled_matrix.shape
+                or not np.allclose(raw_markov_matrix.sum(axis=1), 1.0, atol=1e-6)
+            ):
+                raw_markov_matrix = compiled_matrix
 
         if (
             model == "generic_markov"
@@ -936,7 +1127,9 @@ class LayerStackSpec:
             0,
             min(
                 int(
-                    self.markov_start_state
+                    diffax_compiled["markov_start_state"]
+                    if diffax_compiled is not None
+                    else self.markov_start_state
                 ),
                 max(
                     0,
@@ -987,12 +1180,23 @@ class LayerStackSpec:
                 self.state_b_dv
             ),
             state_b_h=state_b_h,
+            state_a_layer_type=str(
+                self.state_a_layer_type
+                or ""
+            ).strip(),
+            state_b_layer_type=str(
+                self.state_b_layer_type
+                or ""
+            ).strip(),
+            layer_types=layer_types,
             markov_states=markov_states,
             markov_transition_matrix=markov_matrix,
             markov_probability_controls=(
                 markov_probability_controls
             ),
             markov_start_state=markov_start_state,
+            diffax=diffax_definition,
+            layer_cell=_normalize_layer_cell(self.layer_cell),
             definition_mode=mode,
             vector_mode=vector_mode,
             spacing_mode=spacing_mode,
@@ -1079,6 +1283,12 @@ class LayerStackSpec:
             "state_b_du": normalized.state_b_du,
             "state_b_dv": normalized.state_b_dv,
             "state_b_h": normalized.state_b_h,
+            "state_a_layer_type": normalized.state_a_layer_type,
+            "state_b_layer_type": normalized.state_b_layer_type,
+            "layer_types": [
+                layer_type.to_dict()
+                for layer_type in normalized.layer_types
+            ],
             "markov_states": [
                 state.to_dict()
                 for state in normalized.markov_states
@@ -1091,6 +1301,12 @@ class LayerStackSpec:
             ),
             "markov_start_state": (
                 normalized.markov_start_state
+            ),
+            "diffax": (
+                normalized.diffax
+            ),
+            "layer_cell": dict(
+                normalized.layer_cell
             ),
             "definition_mode": (
                 normalized.definition_mode
@@ -1274,6 +1490,17 @@ class LayerStackSpec:
                         )
                     )
 
+        raw_layer_types = _decode_structured_ini_value(
+            values.get(
+                "layer_types",
+                values.get(
+                    "layer_types_json",
+                    [],
+                ),
+            ),
+            [],
+        )
+
         return cls(
             enabled=_as_bool(
                 values.get(
@@ -1281,6 +1508,23 @@ class LayerStackSpec:
                     False,
                 )
             ),
+            layer_types=normalize_layer_types(
+                raw_layer_types
+            ),
+            state_a_layer_type=str(
+                values.get(
+                    "state_a_layer_type",
+                    "",
+                )
+                or ""
+            ).strip(),
+            state_b_layer_type=str(
+                values.get(
+                    "state_b_layer_type",
+                    "",
+                )
+                or ""
+            ).strip(),
             model=str(
                 values.get(
                     "model",
@@ -1430,6 +1674,28 @@ class LayerStackSpec:
                 values.get(
                     "markov_start_state",
                     0,
+                )
+            ),
+            diffax=(
+                dict(values.get("diffax"))
+                if isinstance(values.get("diffax"), Mapping)
+                else _decode_structured_ini_value(
+                    values.get(
+                        "diffax",
+                        {},
+                    ),
+                    {},
+                )
+            ) or {},
+            layer_cell=_normalize_layer_cell(
+                values.get("layer_cell")
+                if isinstance(values.get("layer_cell"), Mapping)
+                else _decode_structured_ini_value(
+                    values.get(
+                        "layer_cell",
+                        {},
+                    ),
+                    {},
                 )
             ),
             definition_mode=str(
@@ -1628,6 +1894,10 @@ def absolute_sequence_layers(
                 ),
                 normal_delta=float(
                     cumulative_normal_delta
+                ),
+                layer_type=str(
+                    layer.layer_type
+                    or ""
                 ),
             )
         )
@@ -2956,3 +3226,562 @@ def validate_fixed_stacking_refinement_config(
         key=str.lower,
     )
 
+
+
+# =============================================================================
+# Layer types
+#
+# A layer type is a subset of the source-structure sites. Every realized
+# layer belongs to exactly one type: the type of its sequence row
+# (deterministic models) or of its stochastic state (Markov models).
+#
+# Type index 0 is always the whole source structure (label ""), so inputs
+# without layer types behave exactly as before.
+#
+# Centering
+# ---------
+# Each type is centered on its own mid-plane, so the stacking vector h is the
+# distance between the mid-planes of consecutive layers, wherever the layers
+# sit in the parent cell.
+#
+# A picked layer may straddle the c boundary of the parent cell (atoms at
+# z = 0.98 and z = 0.02). Its sites are first unwrapped along c by integers
+# so the layer is contiguous; then the layer is shifted onto its mid-plane:
+#
+#     z_effective[t, i] = z_unwrapped[t, i] - mid_t + mid(all sites)
+#     site_offsets[t, i] = z_source[i] - z_effective[t, i]
+#
+# applied as  frac_effective = frac_source - (0, 0, site_offsets[type, site]).
+# It is subtracted on top of the existing whole-structure normal centering,
+# so type 0 (all zeros) keeps the historical coordinates bit for bit. Because
+# the offsets are fractional they follow refined lattice parameters, and
+# inside pair vectors they only add constants to delta_fractional[:, 2].
+# =============================================================================
+
+WHOLE_STRUCTURE_LAYER_TYPE = ""
+
+
+def _state_field(
+    state,
+    name: str,
+    default: str = "",
+) -> str:
+    """Read a field from a StackingMarkovState or from its dict form."""
+    if isinstance(state, Mapping):
+        value = state.get(name, default)
+    else:
+        value = getattr(state, name, default)
+
+    return str(value if value is not None else default)
+
+
+def normalize_layer_types(
+    raw_layer_types,
+) -> List[LayerTypeDefinition]:
+    """
+    Return clean layer-type definitions with unique, non-empty labels.
+    """
+    output: List[LayerTypeDefinition] = []
+    seen = set()
+
+    for type_index, item in enumerate(
+        raw_layer_types
+        or []
+    ):
+        default_label = f"L{type_index + 1}"
+
+        if isinstance(
+            item,
+            LayerTypeDefinition,
+        ):
+            definition = LayerTypeDefinition.from_dict(
+                item.to_dict(),
+                default_label=default_label,
+            )
+
+        elif isinstance(
+            item,
+            Mapping,
+        ):
+            definition = LayerTypeDefinition.from_dict(
+                item,
+                default_label=default_label,
+            )
+
+        else:
+            continue
+
+        base_label = str(
+            definition.label
+            or default_label
+        ).strip() or default_label
+
+        label = base_label
+        suffix = 2
+
+        while label in seen:
+            label = f"{base_label}_{suffix}"
+            suffix += 1
+
+        definition.label = label
+        seen.add(label)
+        output.append(definition)
+
+    return output
+
+
+def layer_types_in_use(
+    stack_spec: "LayerStackSpec",
+) -> bool:
+    """
+    True when at least one realized layer can use a layer type other than
+    the whole structure.
+    """
+    if not stack_spec.layer_types:
+        return False
+
+    labels = [
+        str(row.layer_type or "")
+        for row in stack_spec.sequence
+    ]
+
+    labels.extend(
+        _state_field(state, "layer_type")
+        for state in stack_spec.markov_states
+    )
+
+    labels.extend(
+        [
+            str(stack_spec.state_a_layer_type or ""),
+            str(stack_spec.state_b_layer_type or ""),
+        ]
+    )
+
+    return any(
+        label.strip()
+        for label in labels
+    )
+
+
+@dataclass
+class LayerTypeTable:
+    """
+    Resolved layer types for one source structure.
+
+    labels[0] is "" (whole structure); site_masks[t, i] is True when source
+    site i belongs to type t; site_offsets[t, i] is the fractional c offset
+    applied to site i inside a layer of type t (zero outside the type and
+    for type 0); z_offsets[t] is the mid-plane shift of type t (reporting).
+    """
+
+    labels: List[str]
+    site_masks: np.ndarray
+    z_offsets: np.ndarray
+    site_offsets: np.ndarray
+
+    @property
+    def number_of_types(self) -> int:
+        return int(len(self.labels))
+
+    @property
+    def number_of_sites(self) -> int:
+        return int(self.site_masks.shape[1])
+
+    def index(
+        self,
+        label: str,
+        *,
+        context: str = "",
+    ) -> int:
+        label = str(label or "").strip()
+
+        try:
+            return self.labels.index(label)
+        except ValueError:
+            known = ", ".join(
+                repr(item)
+                for item in self.labels[1:]
+            ) or "none"
+
+            where = f" ({context})" if context else ""
+
+            raise ValueError(
+                f"Unknown layer type {label!r}{where}. "
+                f"Defined layer types: {known}."
+            ) from None
+
+    def sites(
+        self,
+        type_index: int,
+    ) -> np.ndarray:
+        return np.flatnonzero(
+            self.site_masks[int(type_index)]
+        )
+
+    def site_counts(self) -> np.ndarray:
+        return np.count_nonzero(
+            self.site_masks,
+            axis=1,
+        ).astype(np.int64)
+
+    def site_weights(
+        self,
+        type_frequencies,
+    ) -> np.ndarray:
+        """
+        Expected number of occurrences of every source site per layer
+        (or per period), given how often each type occurs.
+        """
+        frequencies = np.asarray(
+            type_frequencies,
+            dtype=float,
+        ).reshape(-1)
+
+        if frequencies.size != self.number_of_types:
+            raise ValueError(
+                "type_frequencies must have one value per layer type."
+            )
+
+        return frequencies @ self.site_masks.astype(float)
+
+
+def build_layer_type_table(
+    stack_spec: "LayerStackSpec",
+    source_fractional,
+) -> LayerTypeTable:
+    """
+    Resolve the layer types of a stacking spec against the source sites.
+    """
+    source_fractional = np.asarray(
+        source_fractional,
+        dtype=float,
+    ).reshape(-1, 3)
+
+    number_of_sites = int(source_fractional.shape[0])
+
+    if number_of_sites <= 0:
+        raise ValueError(
+            "The source structure contains no sites."
+        )
+
+    labels = [WHOLE_STRUCTURE_LAYER_TYPE]
+    masks = [np.ones(number_of_sites, dtype=bool)]
+
+    for definition in normalize_layer_types(
+        stack_spec.layer_types
+    ):
+        indices = np.asarray(
+            definition.site_indices,
+            dtype=np.int64,
+        )
+
+        if indices.size == 0:
+            raise ValueError(
+                f"Layer type {definition.label!r} contains no atoms."
+            )
+
+        if (
+            np.min(indices) < 0
+            or np.max(indices) >= number_of_sites
+        ):
+            raise ValueError(
+                f"Layer type {definition.label!r} refers to site "
+                f"indices outside the source structure "
+                f"(0..{number_of_sites - 1}). The structure file has "
+                "probably changed since the layers were picked; pick "
+                "them again."
+            )
+
+        mask = np.zeros(number_of_sites, dtype=bool)
+        mask[indices] = True
+
+        labels.append(str(definition.label))
+        masks.append(mask)
+
+    site_masks = np.vstack(masks)
+
+    frac_z = source_fractional[:, 2]
+
+    def _mid(values: np.ndarray) -> float:
+        return 0.5 * (
+            float(np.min(values))
+            + float(np.max(values))
+        )
+
+    reference_mid = _mid(frac_z)
+
+    z_offsets = np.zeros(
+        len(labels),
+        dtype=float,
+    )
+
+    site_offsets = np.zeros(
+        (len(labels), number_of_sites),
+        dtype=float,
+    )
+
+    for type_index in range(1, len(labels)):
+        sites = np.flatnonzero(site_masks[type_index])
+
+        unwrapped = _contiguous_along_c(frac_z[sites])
+
+        mid = _mid(unwrapped)
+
+        effective = unwrapped - mid + reference_mid
+
+        site_offsets[type_index, sites] = frac_z[sites] - effective
+
+        z_offsets[type_index] = mid - reference_mid
+
+    return LayerTypeTable(
+        labels=labels,
+        site_masks=site_masks,
+        z_offsets=z_offsets,
+        site_offsets=site_offsets,
+    )
+
+
+def _contiguous_along_c(
+    frac_z: np.ndarray,
+) -> np.ndarray:
+    """
+    Shift fractional z values by integers so that they form one contiguous
+    group: the cell boundary is moved into the largest empty gap.
+
+    Values already contiguous are returned unchanged (only an integer shift
+    of the whole group is never applied), so layers that do not straddle the
+    boundary keep their coordinates exactly.
+    """
+    frac_z = np.asarray(frac_z, dtype=float)
+
+    if frac_z.size <= 1:
+        return frac_z.copy()
+
+    span = float(np.max(frac_z) - np.min(frac_z))
+
+    wrapped = np.mod(frac_z, 1.0)
+    order = np.argsort(wrapped)
+    ordered = wrapped[order]
+
+    gaps = np.diff(ordered)
+    wrap_gap = 1.0 - float(ordered[-1] - ordered[0])
+
+    if gaps.size == 0 or wrap_gap >= float(np.max(gaps)):
+        # The largest gap already crosses the cell boundary.
+        candidate = wrapped
+    else:
+        cut = int(np.argmax(gaps))
+        threshold = float(ordered[cut + 1])
+        candidate = np.where(wrapped >= threshold, wrapped - 1.0, wrapped)
+
+    candidate_span = float(np.max(candidate) - np.min(candidate))
+
+    if span <= candidate_span + 1.0e-12:
+        return frac_z.copy()
+
+    # Keep the group near its original position.
+    shift = np.round(float(np.mean(frac_z - candidate)))
+    return candidate + shift
+
+
+def sequence_row_type_indices(
+    stack_spec: "LayerStackSpec",
+    table: LayerTypeTable,
+) -> np.ndarray:
+    """
+    Layer-type index of every row of the periodic sequence.
+    """
+    return np.asarray(
+        [
+            table.index(
+                row.layer_type,
+                context=f"sequence row {row_index} ({row.label})",
+            )
+            for row_index, row in enumerate(stack_spec.sequence)
+        ],
+        dtype=np.int64,
+    )
+
+
+def stochastic_state_type_indices(
+    stack_spec: "LayerStackSpec",
+    table: LayerTypeTable,
+) -> np.ndarray:
+    """
+    Layer-type index of every stochastic state.
+
+    Same state convention as the stochastic geometry: the generic Markov
+    states when any are defined, otherwise the two A/B states.
+    """
+    states = list(stack_spec.markov_states or [])
+
+    if states:
+        return np.asarray(
+            [
+                table.index(
+                    _state_field(state, "layer_type"),
+                    context=(
+                        f"stacking state {state_index} "
+                        f"({_state_field(state, 'label', f'S{state_index}')})"
+                    ),
+                )
+                for state_index, state in enumerate(states)
+            ],
+            dtype=np.int64,
+        )
+
+    return np.asarray(
+        [
+            table.index(
+                stack_spec.state_a_layer_type,
+                context="stacking state A",
+            ),
+            table.index(
+                stack_spec.state_b_layer_type,
+                context="stacking state B",
+            ),
+        ],
+        dtype=np.int64,
+    )
+
+
+def type_effective_fractional(
+    source_fractional,
+    table: LayerTypeTable,
+) -> np.ndarray:
+    """
+    Per-type effective source fractional coordinates, shape
+    (number_of_types, number_of_sites, 3), with each type shifted onto its
+    own mid-plane. In-plane coordinates are not wrapped here.
+    """
+    source_fractional = np.asarray(
+        source_fractional,
+        dtype=float,
+    ).reshape(-1, 3)
+
+    output = np.repeat(
+        source_fractional[None, :, :],
+        table.number_of_types,
+        axis=0,
+    )
+
+    output[:, :, 2] -= table.z_offsets[:, None]
+
+    return output
+
+
+def parent_cell_layer_stack(
+    source_fractional,
+    lattice_matrix,
+    layer_types,
+) -> Dict[str, Any]:
+    """
+    Stacking that reproduces the parent cell from picked layer types.
+
+    The layer types are ordered by the height of their mid-planes along c.
+    Consecutive mid-planes are joined by the matching fraction of the parent
+    c vector, split into the stacking basis (a, b, layer normal):
+
+        dz * c = dz * (alpha * a + beta * b + gamma * n)
+
+    so a transition is (du, dv, h) = dz * (alpha, beta, gamma). The last
+    layer is joined to the first layer of the next cell (dz closes to 1).
+
+    Returns a dict with:
+
+        order            layer-type labels in stacking order
+        transitions      list of (du, dv, h): transition k joins order[k]
+                         to order[k + 1]; the last one is the closure
+        nominal_spacing  mean h (Angstrom)
+        sequence         incremental SequenceLayer rows (one per type)
+        repeat_period    closing step in units of nominal_spacing
+        repeat_shift_u   total a shift per period (= alpha)
+        repeat_shift_v   total b shift per period (= beta)
+    """
+    definitions = normalize_layer_types(layer_types)
+
+    if not definitions:
+        raise ValueError("No layer types were defined.")
+
+    lattice_matrix = np.asarray(lattice_matrix, dtype=float).reshape(3, 3)
+
+    table = build_layer_type_table(
+        LayerStackSpec(layer_types=definitions),
+        source_fractional,
+    )
+
+    source_fractional = np.asarray(source_fractional, dtype=float).reshape(-1, 3)
+    frac_z = source_fractional[:, 2]
+    reference_mid = 0.5 * (float(np.min(frac_z)) + float(np.max(frac_z)))
+
+    # Mid-plane of every type, as a fractional c coordinate in [0, 1).
+    mids = {
+        definition.label: float(
+            np.mod(
+                table.z_offsets[table.index(definition.label)] + reference_mid,
+                1.0,
+            )
+        )
+        for definition in definitions
+    }
+
+    order = sorted(mids, key=lambda label: mids[label])
+
+    vector_a, vector_b, normal = layer_basis(lattice_matrix)
+
+    alpha, beta, gamma = np.linalg.solve(
+        np.column_stack((vector_a, vector_b, normal)),
+        lattice_matrix[2],
+    )
+
+    if gamma <= _EPSILON:
+        raise ValueError(
+            "The parent c axis has no component normal to the layers."
+        )
+
+    steps = []
+
+    for position, label in enumerate(order):
+        if position + 1 < len(order):
+            dz = mids[order[position + 1]] - mids[label]
+        else:
+            dz = 1.0 - (mids[label] - mids[order[0]])
+
+        if len(order) == 1:
+            dz = 1.0
+
+        steps.append(float(dz))
+
+    transitions = [
+        (float(dz * alpha), float(dz * beta), float(dz * gamma))
+        for dz in steps
+    ]
+
+    nominal_spacing = float(gamma) / float(len(order))
+
+    sequence = [
+        SequenceLayer(
+            label=str(label),
+            enabled=True,
+            shift_u=0.0 if position == 0 else transitions[position - 1][0],
+            shift_v=0.0 if position == 0 else transitions[position - 1][1],
+            stack_coordinate=(
+                0.0
+                if position == 0
+                else transitions[position - 1][2] / nominal_spacing
+            ),
+            normal_delta=0.0,
+            layer_type=str(label),
+        )
+        for position, label in enumerate(order)
+    ]
+
+    return {
+        "order": list(order),
+        "transitions": transitions,
+        "nominal_spacing": nominal_spacing,
+        "sequence": sequence,
+        "repeat_period": transitions[-1][2] / nominal_spacing,
+        "repeat_shift_u": float(alpha),
+        "repeat_shift_v": float(beta),
+    }

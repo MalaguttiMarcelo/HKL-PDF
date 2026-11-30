@@ -81,6 +81,27 @@ def build_pdf_model(
         pair_cutoff
     )
 
+    from pdf_fitting.cif_symmetry import install as _install_cif_symmetry
+
+    _install_cif_symmetry()
+
+    # TOPAS generate_stack_sequences supercells (bulk stacking faults, no
+    # finite crystallite). The layers come with the model.
+    from pdf_fitting.models.topas_supercell_pdf import (
+        TopasStackingPdfModel,
+        topas_stacking_enabled,
+    )
+
+    if topas_stacking_enabled(config):
+        _status(status_callback, "Initializing TOPAS supercell stacking model...")
+        return TopasStackingPdfModel(
+            config=config,
+            r_exp=r_exp,
+            pair_cutoff=pair_cutoff,
+            stop_event=stop_event,
+            status_callback=status_callback,
+        )
+
     if "structure_file" not in config:
         raise KeyError(
             "The model configuration has no structure_file."

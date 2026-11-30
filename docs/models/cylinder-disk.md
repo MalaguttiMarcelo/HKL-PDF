@@ -22,6 +22,10 @@ cyl_axis_l = 1.0
 
 ## Geometry
 
+The axis `cyl_axis_h`, `cyl_axis_k`, `cyl_axis_l` is a **direct-lattice
+direction** $[uvw]$ (despite the parameter names), converted to Cartesian
+coordinates with the current lattice.
+
 For pair length $L$ and angle $\phi$ to the axis,
 
 $$
@@ -57,11 +61,27 @@ $$
 \gamma_{\mathrm{axial}}.
 $$
 
+Every shell is multiplied by its own $\gamma_{\mathrm{cyl}}$. The negative
+baseline uses the matching smooth function $\bar\gamma(r)$, so that
+$G=s\,4\pi\rho_0 r[g(r)-\bar\gamma(r)]$.
+
 ## Thickness distribution
 
-A positive `cyl_thickness_std` activates a lognormal thickness average.
+A positive `cyl_thickness_std` activates a lognormal thickness average. With
+$\sigma^2=\ln(1+s_T^2/\bar T^2)$ and $\mu=\ln\bar T-\sigma^2/2$, the axial
+factor becomes the thickness-weighted average
+$\langle(T-z)_+\rangle/\langle T\rangle$:
+
+$$
+\gamma_{\mathrm{axial}}(z)=\frac{e^{-\mu-\sigma^{2}/2}}{2}\left[
+e^{\mu+\sigma^{2}/2}\left(1+\operatorname{erf}\frac{\mu+\sigma^{2}-\ln z}{\sqrt2\,\sigma}\right)
++z\left(\operatorname{erfc}\frac{\mu-\ln z}{\sqrt2\,\sigma}-2\right)\right].
+$$
 
 Direct lognormal parameters `cyl_mu` and `cyl_sigma` are also recognized.
+
+The diameter of the main model is monodisperse. The SAXS belly can use a
+lognormal diameter distribution.
 
 ## Interpretation
 

@@ -1603,6 +1603,10 @@ class InputBuilder(QtWidgets.QWidget):
         Heavy pymatgen and CIF imports are intentionally local so they do not slow
         down normal GUI startup.
         """
+        from pdf_fitting.cif_symmetry import install as _install_cif_symmetry
+
+        _install_cif_symmetry()
+
         path = str(self.le_structure.text() or "").strip()
 
         if not path or not os.path.exists(path):
@@ -1671,6 +1675,14 @@ class InputBuilder(QtWidgets.QWidget):
             or {}
         )
 
+
+        current_parameters = dict(getattr(self, "_loaded_initial_values", {}) or {})
+        for tbl in (self.tbl_struct, self.tbl_instr, self.tbl_size, self.tbl_saxs):
+            try:
+                current_parameters.update(tbl.extract()[0])
+            except Exception:  # noqa: BLE001
+                pass
+        initial_state["current_parameters"] = current_parameters
 
         dialog = FiniteCrystalliteBuilderDialog(
             self,
@@ -4375,6 +4387,12 @@ class InputBuilder(QtWidgets.QWidget):
         if not isinstance(cfg, dict):
             return
 
+        # Parameter values of the loaded input (DIFFaX prm declarations must
+        # not overwrite refined values that only live in the input text).
+        self._loaded_initial_values = dict(
+            cfg.get("initial") or cfg.get("initial_values") or {}
+        )
+
         self._block = True
         try:
             # ---- files ----
@@ -5800,6 +5818,9 @@ class InputBuilder(QtWidgets.QWidget):
                     "markov_states",
                     "markov_transition_matrix",
                     "markov_probability_controls",
+                    "layer_types",
+                    "diffax",
+                    "layer_cell",
                 ):
                     structured_value = out[
                         "layer_stacking"
@@ -5813,6 +5834,7 @@ class InputBuilder(QtWidgets.QWidget):
                         (
                             list,
                             tuple,
+                            dict,
                         ),
                     ):
                         out[
@@ -5839,6 +5861,9 @@ class InputBuilder(QtWidgets.QWidget):
                     "markov_states",
                     "markov_transition_matrix",
                     "markov_probability_controls",
+                    "layer_types",
+                    "diffax",
+                    "layer_cell",
                 ):
                     structured_value = out[
                         "layer_stacking"
@@ -5852,6 +5877,7 @@ class InputBuilder(QtWidgets.QWidget):
                         (
                             list,
                             tuple,
+                            dict,
                         ),
                     ):
                         out[
@@ -6157,6 +6183,25 @@ class InputBuilder(QtWidgets.QWidget):
                                 ),
                             )
 
+                    # DIFFaX / TOPAS prm declarations: create the missing
+                    # phase parameters (existing / refined ones are kept).
+                    diffax_definition = stacking_spec.get("diffax") or {}
+                    if diffax_definition:
+                        from pdf_fitting.models.diffax_stacking import DiffaxModel
+
+                        diffax_model = DiffaxModel.from_any(diffax_definition)
+                        known = set(getattr(self, "_loaded_initial_values", {}) or {})
+                        for declared in (diffax_model.parameters if diffax_model else []):
+                            if declared.name in out["initial_values"] or declared.name in known:
+                                continue
+                            out["initial_values"][declared.name] = float(declared.value)
+                            out["refinable_parameters"][declared.name] = bool(declared.refine)
+                            if declared.minimum is not None or declared.maximum is not None:
+                                out["bounds"][declared.name] = (
+                                    "" if declared.minimum is None else str(declared.minimum),
+                                    "" if declared.maximum is None else str(declared.maximum),
+                                )
+
                 elif (
                     stacking_enabled
                     and stacking_model_name
@@ -6406,6 +6451,50 @@ class InputBuilder(QtWidgets.QWidget):
 
                 except Exception:
                     physical_transitions = []
+
+                # Stacking disabled: the stacking-fault model must not reach
+                # the refinement. Write no stacking parameters and delete the
+                # ones left in the input (stack_* / stacking_*). The model
+                # itself stays in [layer_stacking] (enabled = false), so
+                # enabling it again restores it.
+                if not stacking_enabled:
+                    physical_transitions = []
+
+                    stale_stacking_names = sorted(
+                        {
+                            str(parameter_name)
+                            for section_name in (
+                                "initial_values",
+                                "refinable_parameters",
+                                "bounds",
+                            )
+                            for parameter_name in (
+                                out.get(section_name, {}) or {}
+                            ).keys()
+                            if str(parameter_name).lower().startswith(
+                                ("stack_", "stacking_")
+                            )
+                        }
+                    )
+
+                    for section_name in (
+                        "initial_values",
+                        "refinable_parameters",
+                        "bounds",
+                    ):
+                        for parameter_name in stale_stacking_names:
+                            out[section_name].pop(parameter_name, None)
+                        _add_del(section_name, stale_stacking_names)
+
+                    # Also the ones only present in the original input text.
+                    out["__delete_prefixes__"] = {
+                        section_name: ["stack_", "stacking_"]
+                        for section_name in (
+                            "initial_values",
+                            "refinable_parameters",
+                            "bounds",
+                        )
+                    }
 
                 generic_parameter_names = []
 

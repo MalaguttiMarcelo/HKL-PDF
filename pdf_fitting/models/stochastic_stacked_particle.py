@@ -384,6 +384,37 @@ def build_stochastic_stacked_particle(
         normal,
     )
 
+    # Layer types: a layer in state s holds only the sites of the type of s,
+    # shifted onto the mid-plane of that type.
+    from pdf_fitting.models.layer_stacking import (
+        build_layer_type_table,
+        stochastic_state_type_indices,
+    )
+
+    _type_table = build_layer_type_table(
+        stack_spec,
+        structure.frac_coords,
+    )
+
+    _state_types = stochastic_state_type_indices(
+        stack_spec,
+        _type_table,
+    )
+
+    _type_sites = [
+        _type_table.sites(type_index)
+        for type_index in range(_type_table.number_of_types)
+    ]
+
+    _type_base_atoms = [
+        np.asarray(base_atoms, dtype=float)[_type_sites[type_index]]
+        - _type_table.site_offsets[
+            type_index, _type_sites[type_index]
+        ][:, None]
+        * np.asarray(lattice[2], dtype=float)[None, :]
+        for type_index in range(_type_table.number_of_types)
+    ]
+
     (
         u_min,
         u_max,
@@ -445,6 +476,15 @@ def build_stochastic_stacked_particle(
 
         layer_atom_count = 0
 
+        _layer_type = int(
+            _state_types[
+                int(realized.sequence_index)
+            ]
+        )
+
+        layer_base_atoms = _type_base_atoms[_layer_type]
+        layer_site_indices = _type_sites[_layer_type]
+
         for cell_u in range(
             u_min,
             u_max
@@ -463,7 +503,7 @@ def build_stochastic_stacked_particle(
                 )
 
                 positions = (
-                    base_atoms
+                    layer_base_atoms
                     + cell_translation[
                         None,
                         :
@@ -502,9 +542,11 @@ def build_stochastic_stacked_particle(
                     inside
                 ]
 
-                selected_site_indices = np.flatnonzero(
-                    inside
-                )
+                selected_site_indices = layer_site_indices[
+                    np.flatnonzero(
+                        inside
+                    )
+                ]
 
                 count = int(
                     selected_positions.shape[0]

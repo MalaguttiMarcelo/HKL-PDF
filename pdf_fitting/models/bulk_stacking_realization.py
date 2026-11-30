@@ -25,7 +25,9 @@ from pdf_fitting.models.compiled_stochastic_geometry import (
 
 from pdf_fitting.models.layer_stacking import (
     LayerStackSpec,
+    build_layer_type_table,
     layer_basis,
+    stochastic_state_type_indices,
 )
 
 
@@ -252,6 +254,22 @@ def build_bulk_stacking_realization(
         normal,
     )
 
+    # Layer types: a layer in state s holds only the sites of the type of s,
+    # shifted onto the mid-plane of that type.
+    type_table = build_layer_type_table(
+        stack_spec,
+        source_fractional,
+    )
+
+    state_types = stochastic_state_type_indices(
+        stack_spec,
+        type_table,
+    )
+
+    source_sites = list(
+        source_structure.sites
+    )
+
     atom_cartesian_rows = []
     atom_species = []
     atom_state_indices = []
@@ -286,8 +304,37 @@ def build_bulk_stacking_realization(
             layer_index
         ] = origin
 
+        layer_state = int(
+            state_path[
+                layer_index
+            ]
+        )
+
+        type_index = int(
+            state_types[
+                layer_state
+            ]
+        )
+
+        type_sites = type_table.sites(
+            type_index
+        )
+
         atom_cartesian_rows.append(
-            source_cartesian
+            source_cartesian[
+                type_sites
+            ]
+            - type_table.site_offsets[
+                type_index,
+                type_sites,
+            ][
+                :,
+                None
+            ]
+            * parent_lattice[2][
+                None,
+                :
+            ]
             + origin[
                 None,
                 :
@@ -295,20 +342,16 @@ def build_bulk_stacking_realization(
         )
 
         atom_species.extend(
-            site.species
-            for site in source_structure.sites
+            source_sites[int(site_index)].species
+            for site_index in type_sites
         )
 
         atom_state_indices.extend(
             [
-                int(
-                    state_path[
-                        layer_index
-                    ]
-                )
+                layer_state
             ]
-            * len(
-                source_structure.sites
+            * int(
+                type_sites.size
             )
         )
 

@@ -729,6 +729,20 @@ class PDFCalculator:
             dtype=np.float64,
         )
 
+        # Stacked models with layer types: each source site occurs with its
+        # own weight (see set_stacked_site_weights). Kept across shell-table
+        # replacements, which call this method again.
+        stacked_weights = getattr(self, "_stacked_site_weights", None)
+
+        if (
+            stacked_weights is not None
+            and len(stacked_weights) == len(species)
+        ):
+            counts = np.zeros(len(self._unique_species), dtype=np.float64)
+
+            for symbol, weight in zip(species, stacked_weights):
+                counts[self._species_index[symbol]] += float(weight)
+
         self._set_composition_weights(counts)
 
         # Periodic shell tables carry occupancy terms: weight the shells and
@@ -736,6 +750,53 @@ class PDFCalculator:
         # occ_<site> parameters during evaluate()).
         if getattr(self, "_occ", None) is not None:
             self._apply_occupancies(None, force=True)
+
+    def set_stacked_site_weights(
+        self,
+        site_weights,
+    ) -> None:
+        """
+        Composition of a stacked model whose layers use different subsets of
+        the source sites (layer types).
+
+        site_weights[i] is the expected number of occurrences of source site
+        i per stacking period (or per layer); only ratios matter. The
+        concentrations and Faber-Ziman weights are rebuilt from these
+        weighted species counts. The number density of stacked models comes
+        from the stacking geometry, not from these counts.
+
+        Pass None to return to the plain source-cell composition.
+        """
+        if site_weights is None:
+            self._stacked_site_weights = None
+            self._init_composition_constants()
+            return
+
+        weights = np.asarray(
+            site_weights,
+            dtype=np.float64,
+        ).reshape(-1)
+
+        species = list(self._species_all)
+
+        if weights.size != len(species):
+            raise ValueError(
+                "site_weights must have one value per source site "
+                f"({len(species)}), got {weights.size}."
+            )
+
+        if not np.all(np.isfinite(weights)) or np.any(weights < 0.0):
+            raise ValueError(
+                "site_weights must be finite and non-negative."
+            )
+
+        if float(np.sum(weights)) <= 0.0:
+            raise ValueError(
+                "The layer types contain no atoms."
+            )
+
+        self._stacked_site_weights = weights.copy()
+        self._init_composition_constants()
 
     def _set_composition_weights(self, counts: np.ndarray) -> None:
         """
@@ -2903,12 +2964,16 @@ class PDFCalculator:
         # ---------------------------------------------------------
         # Current constrained lattice
         # ---------------------------------------------------------
-        a = float(params.get("a", self.structure_handler.structure.lattice.a))
-        b = float(params.get("b", a))
-        c = float(params.get("c", a))
-        alpha = float(params.get("alpha", 90.0))
-        beta = float(params.get("beta", 90.0))
-        gamma = float(params.get("gamma", 90.0))
+        # Missing lattice parameters fall back to the structure's own cell
+        # (they used to fall back to c = a and 90° angles, which is wrong for
+        # any non-cubic cell when the lattice is not among the parameters).
+        _lat0 = self.structure_handler.structure.lattice
+        a = float(params.get("a", _lat0.a))
+        b = float(params.get("b", _lat0.b))
+        c = float(params.get("c", _lat0.c))
+        alpha = float(params.get("alpha", _lat0.alpha))
+        beta = float(params.get("beta", _lat0.beta))
+        gamma = float(params.get("gamma", _lat0.gamma))
 
         lattice_dict = {
             "a": a,
@@ -5179,6 +5244,14 @@ class PDFCalculator:
         try:
             params = params or {}
 
+            # Ticks follow the current model: refined coordinates move the
+            # shells and occupancies weight them (empty-site shells vanish).
+            for _update in ("_apply_coordinates", "_apply_occupancies"):
+                try:
+                    getattr(self, _update)(params)
+                except Exception:
+                    pass
+
             shell_frac = getattr(self, "_shell_frac", None)
             shell_pair_id = getattr(self, "_shell_pair_id", None)
             shell_dir = getattr(self, "_shell_recip_hkl", None)
@@ -5302,11 +5375,30 @@ class PDFCalculator:
             # ---------------------------------------------------------
             merged = {}
 
+            # Occupancy-weighted neighbours per centre atom of each shell.
+            mult_eff = getattr(self, "_shell_mult_eff", None)
+            if mult_eff is not None and np.shape(mult_eff) == shell_mult.shape:
+                coord = np.asarray(mult_eff, dtype=float)
+                # Hide shells with < 0.005 neighbours (near-empty antisites).
+                valid = valid & (coord > 5e-3)
+            else:
+                coord = shell_mult.astype(float)
+
+            # a-b and b-a channels hold the same distances: keep one of them.
+            ordered = {tuple(str(x) for x in p) for p in pair_list if len(tuple(p)) == 2}
+
             for pid in np.unique(shell_pair_id[valid]):
                 pid = int(pid)
 
                 if pid < 0 or pid >= len(pair_labels):
                     continue
+
+                try:
+                    aa, bb = (str(x) for x in pair_list[pid])
+                    if aa > bb and (bb, aa) in ordered:
+                        continue
+                except Exception:
+                    pass
 
                 pair = pair_labels[pid]
                 mask = valid & (shell_pair_id == pid)
@@ -5318,6 +5410,7 @@ class PDFCalculator:
                 kk = shell_k[mask]
                 dd = shell_dir[mask]
                 mm = shell_mult[mask]
+                cc = coord[mask]
 
                 if pair not in merged:
                     merged[pair] = {
@@ -5325,15 +5418,17 @@ class PDFCalculator:
                         "shell": [],
                         "direction": [],
                         "multiplicity": [],
+                        "coordination": [],
                     }
 
-                for rval, kval, dval, mval in zip(rr, kk, dd, mm):
+                for rval, kval, dval, mval, cval in zip(rr, kk, dd, mm, cc):
                     h, k, l = [int(x) for x in dval]
 
                     merged[pair]["r"].append(float(rval))
                     merged[pair]["shell"].append(int(kval) + 1)
                     merged[pair]["direction"].append(f"[{h} {k} {l}]")
                     merged[pair]["multiplicity"].append(int(mval))
+                    merged[pair]["coordination"].append(float(cval))
 
             # ---------------------------------------------------------
             # Sort each pair by distance and optionally downsample.
@@ -5354,6 +5449,7 @@ class PDFCalculator:
                 shells = [data["shell"][i] for i in order]
                 directions = [data["direction"][i] for i in order]
                 multiplicities = [data["multiplicity"][i] for i in order]
+                coordination = [data["coordination"][i] for i in order]
 
                 # Optional downsampling.
                 # By default max_ticks_per_pair is None, so no downsampling happens.
@@ -5372,12 +5468,14 @@ class PDFCalculator:
                     shells = [shells[i] for i in idx]
                     directions = [directions[i] for i in idx]
                     multiplicities = [multiplicities[i] for i in idx]
+                    coordination = [coordination[i] for i in idx]
 
                 out["pairs"][pair] = {
                     "r": [float(x) for x in rr],
                     "shell": [int(x) for x in shells],
                     "direction": directions,
                     "multiplicity": [int(x) for x in multiplicities],
+                    "coordination": [float(x) for x in coordination],
                 }
 
         except Exception:
@@ -5452,12 +5550,16 @@ class PDFCalculator:
             return self._warren_cache_value
 
         # --- lattice parameters with constraints ---
-        a = float(params.get("a", self.structure_handler.structure.lattice.a))
-        b = float(params.get("b", a))
-        c = float(params.get("c", a))
-        alpha = float(params.get("alpha", 90.0))
-        beta = float(params.get("beta", 90.0))
-        gamma = float(params.get("gamma", 90.0))
+        # Missing lattice parameters fall back to the structure's own cell
+        # (they used to fall back to c = a and 90° angles, which is wrong for
+        # any non-cubic cell when the lattice is not among the parameters).
+        _lat0 = self.structure_handler.structure.lattice
+        a = float(params.get("a", _lat0.a))
+        b = float(params.get("b", _lat0.b))
+        c = float(params.get("c", _lat0.c))
+        alpha = float(params.get("alpha", _lat0.alpha))
+        beta = float(params.get("beta", _lat0.beta))
+        gamma = float(params.get("gamma", _lat0.gamma))
 
         lattice_dict = {
             "a": a,
@@ -5738,8 +5840,25 @@ class PDFCalculator:
 
         out = np.zeros(len(self._unique_species), dtype=float)
 
+        # With per-site ADP entries (periodic tables), sites that have their own
+        # Biso are handled exactly per site; this vector then only serves the
+        # remaining atoms, which use their element's Biso when it exists.
+        exact_site_biso = getattr(self, "_adp", None) is not None
+
         for i, sp in enumerate(self._unique_species):
             sp_clean = clean_element_name(sp)
+
+            if exact_site_biso:
+                species_value = None
+                for cand in (f"biso_{sp_clean}".lower(),):
+                    if cand in params_lc:
+                        try:
+                            species_value = float(params_lc[cand])
+                        except Exception:
+                            species_value = None
+                if species_value is not None:
+                    out[i] = species_value
+                    continue
 
             # Priority 1: site-specific Biso average.
             if sp_clean in site_biso_by_species and site_biso_by_species[sp_clean]:
@@ -5815,12 +5934,16 @@ class PDFCalculator:
                 return
 
         # --- lattice parameters with constraints ---
-        a = float(params.get("a", self.structure_handler.structure.lattice.a))
-        b = float(params.get("b", a))
-        c = float(params.get("c", a))
-        alpha = float(params.get("alpha", 90.0))
-        beta = float(params.get("beta", 90.0))
-        gamma = float(params.get("gamma", 90.0))
+        # Missing lattice parameters fall back to the structure's own cell
+        # (they used to fall back to c = a and 90° angles, which is wrong for
+        # any non-cubic cell when the lattice is not among the parameters).
+        _lat0 = self.structure_handler.structure.lattice
+        a = float(params.get("a", _lat0.a))
+        b = float(params.get("b", _lat0.b))
+        c = float(params.get("c", _lat0.c))
+        alpha = float(params.get("alpha", _lat0.alpha))
+        beta = float(params.get("beta", _lat0.beta))
+        gamma = float(params.get("gamma", _lat0.gamma))
 
         lattice_dict = {"a": a, "b": b, "c": c, "alpha": alpha, "beta": beta, "gamma": gamma}
         lattice_dict = apply_lattice_constraints(lattice_dict, self.constraints)
@@ -6245,8 +6368,8 @@ class PDFCalculator:
             self._pdf_backend_active == "cuda"
             and self._cuda_pdf_backend is not None
             and not self._uses_fixed_stacked_geometry()
-            # The CUDA width kernel has no anisotropic ADPs yet.
-            and getattr(self, "_adp", None) is None
+            # Per-site / anisotropic displacements: their per-shell thermal
+            # term is computed on the CPU and passed to the GPU width kernel.
         )
 
         need_cartesian_on_cpu = (
@@ -6612,7 +6735,30 @@ class PDFCalculator:
 
             t_cuda_physics = time.perf_counter()
 
+            shell_thermal = None
+
+            if getattr(self, "_adp", None) is not None:
+                # σ²_thermal per shell from the per-site kernel: with
+                # corr = 1 and no δ / strain terms it returns exactly the
+                # thermal part, which the GPU then multiplies by corr.
+                n_shell_adp = int(len(self._shell_alpha_id))
+                thermal_sigma = np.empty(n_shell_adp, dtype=np.float64)
+                shell_sigma_adp(
+                    np.ascontiguousarray(r_ij, dtype=np.float64),
+                    np.ones(n_shell_adp, dtype=np.float64),
+                    np.ascontiguousarray(biso_vals_vec, dtype=np.float64),
+                    self._shell_alpha_id, self._shell_beta_id,
+                    np.zeros(0, dtype=np.float64),
+                    1.0 / (4.0 * np.pi ** 2), 0.0, 0.0,
+                    np.ascontiguousarray(self._shell_frac, dtype=np.float64),
+                    np.ascontiguousarray(np.asarray(M, dtype=np.float64).T @ np.asarray(M, dtype=np.float64)),
+                    self._adp["center"], self._adp["neighbor"], self._adp["rot"],
+                    np.ascontiguousarray(self._adp_entry_betas(params)), thermal_sigma,
+                )
+                shell_thermal = (thermal_sigma * thermal_sigma).astype(np.float32)
+
             self._cuda_pdf_backend.prepare_sigma_amplitude(
+                shell_thermal=shell_thermal,
                 correlation=corr,
                 biso_by_species=biso_vals_vec,
                 density_by_species=densities_vec,

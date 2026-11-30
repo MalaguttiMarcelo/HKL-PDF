@@ -44,9 +44,14 @@ class Panel(QtWidgets.QWidget):
         self.project = None
         self.dataset = None
         self.phase = None
+        self.binder = None
 
     def load(self, win, project, dataset=None, phase=None):
+        from pdf_fitting.project.bindings import Binder
+
         self.win, self.project, self.dataset, self.phase = win, project, dataset, phase
+        # Reads / writes TOPAS-style cell text (names, "= expression").
+        self.binder = Binder(project, dataset, phase) if project is not None else None
 
     def finish(self):
         self.lay.addStretch(1)
@@ -138,8 +143,40 @@ class SettingsPanel(Panel):
 
 
 class ConstraintsPanel(Panel):
+    NAMED_COLS = ("Name", "Value", "Refine", "Min", "Max", "Esd", "Used by")
+
     def __init__(self, parent=None):
         super().__init__(parent)
+
+        # Named parameters (TOPAS "prm").
+        ncard = Card("Named parameters", "type  latt_a 4.71  in any value cell")
+        self.named = QtWidgets.QTableWidget(0, len(self.NAMED_COLS))
+        self.named.setHorizontalHeaderLabels(self.NAMED_COLS)
+        self.named.verticalHeader().setVisible(False)
+        self.named.horizontalHeader().setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
+        self.named.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.named.itemChanged.connect(self._named_changed)
+        ncard.add(self.named, 1)
+        nrow = QtWidgets.QHBoxLayout()
+        n_add, n_del = QtWidgets.QPushButton("Add named parameter"), QtWidgets.QPushButton("Remove selected")
+        n_add.clicked.connect(self._named_add)
+        n_del.clicked.connect(self._named_remove)
+        n_del.setToolTip("Parameters tied to it become free again and keep its value.")
+        nrow.addWidget(n_add)
+        nrow.addWidget(n_del)
+        nrow.addStretch(1)
+        ncard.body_layout.addLayout(nrow)
+        nhint = QtWidgets.QLabel(
+            "In any value cell: “latt_a 4.71” names that parameter (cells with the same name share "
+            "one parameter), “!latt_a 4.71” names it without refining it, “= 1 - occ_s2” derives it "
+            "from an expression. Typing a plain number in the cell removes the name or expression."
+        )
+        nhint.setWordWrap(True)
+        nhint.setObjectName("muted")
+        ncard.add(nhint)
+        self.lay.addWidget(ncard)
+        self._named_names: List[str] = []
+
         card = Card("Constraints", "parameter = expression")
         self.table = QtWidgets.QTableWidget(0, 3)
         self.table.setHorizontalHeaderLabels(("Parameter", "Expression", "Status"))
@@ -150,12 +187,21 @@ class ConstraintsPanel(Panel):
         self.table.setColumnWidth(2, 200)
         self.table.itemChanged.connect(self._changed)
         card.add(self.table, 1)
+        self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        sc = QtGui.QShortcut(QtGui.QKeySequence(QtGui.QKeySequence.Delete), self.table)
+        sc.setContext(Qt.WidgetWithChildrenShortcut)
+        sc.activated.connect(self._remove)
         row = QtWidgets.QHBoxLayout()
-        b_add, b_del = QtWidgets.QPushButton("Add constraint"), QtWidgets.QPushButton("Remove selected")
+        b_add = QtWidgets.QPushButton("Add constraint")
+        b_del = QtWidgets.QPushButton("Remove selected")
+        b_all = QtWidgets.QPushButton("Remove all")
         b_add.clicked.connect(self._add)
         b_del.clicked.connect(self._remove)
+        b_all.clicked.connect(self._remove_all)
+        b_del.setToolTip("Remove the selected constraints (or press Delete). The parameters become free.")
         row.addWidget(b_add)
         row.addWidget(b_del)
+        row.addWidget(b_all)
         row.addStretch(1)
         card.body_layout.addLayout(row)
         hint = QtWidgets.QLabel(
@@ -179,8 +225,103 @@ class ConstraintsPanel(Panel):
                 self.table.setItem(r, 0, QtWidgets.QTableWidgetItem(k))
                 self.table.setItem(r, 1, QtWidgets.QTableWidgetItem(v))
             self._validate()
+            self._fill_named()
         finally:
             self._block = False
+
+    # ---------------------------------------------------------------- named
+    def _fill_named(self):
+        from pdf_fitting.project.bindings import usage
+
+        names = list(self.project.named)
+        self._named_names = names
+        self.named.blockSignals(True)
+        try:
+            self.named.setRowCount(len(names))
+            for r, name in enumerate(names):
+                p = self.project.named[name]
+                cells = (name, fmt_value(p.value), None, fmt_value(p.min), fmt_value(p.max),
+                         "" if p.esd is None else f"{float(p.esd):.3g}", str(usage(self.project, name)))
+                for c, text in enumerate(cells):
+                    if c == 2:
+                        it = QtWidgets.QTableWidgetItem("")
+                        it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable | Qt.ItemIsSelectable)
+                        it.setCheckState(Qt.Checked if p.refine else Qt.Unchecked)
+                    else:
+                        it = QtWidgets.QTableWidgetItem(text)
+                        if c in (5, 6):
+                            it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                    self.named.setItem(r, c, it)
+            self.named.setFixedHeight(self.named.horizontalHeader().height() + 6
+                                      + sum(self.named.rowHeight(i) for i in range(max(len(names), 2))))
+        finally:
+            self.named.blockSignals(False)
+
+    def _named_changed(self, item):
+        r, c = item.row(), item.column()
+        if r >= len(self._named_names):
+            return
+        old = self._named_names[r]
+        p = self.project.named.get(old)
+        if p is None:
+            return
+        text = item.text().strip()
+        if c == 0 and text != old:
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", text) or text in self.project.named:
+                QtWidgets.QToolTip.showText(QtGui.QCursor.pos(), "Use a new name of letters, digits and _.", self.named)
+            else:
+                self._rename(old, text)
+        elif c == 1:
+            v = parse_number(text)
+            if isinstance(v, float):
+                p.value = v
+        elif c == 2:
+            p.refine = item.checkState() == Qt.Checked
+        elif c in (3, 4):
+            v = parse_number(text)
+            if isinstance(v, float) or v is None:
+                if c == 3:
+                    p.min = v
+                else:
+                    p.max = v
+        QtCore.QTimer.singleShot(0, lambda: self.load(self.win, self.project))
+        self.edited.emit()
+
+    def _rename(self, old, new):
+        pat = re.compile(rf"(?<![A-Za-z0-9_.]){re.escape(old)}(?![A-Za-z0-9_.])")
+        self.project.named = {(new if k == old else k): v for k, v in self.project.named.items()}
+        for k, expr in list(self.project.constraints.items()):
+            self.project.constraints[k] = pat.sub(new, expr)
+
+    def _named_add(self):
+        k = 1
+        while f"p{k}" in self.project.named:
+            k += 1
+        self.project.named[f"p{k}"] = Parameter(value=0.0)
+        self.load(self.win, self.project)
+        self.edited.emit()
+
+    def _named_remove(self):
+        from pdf_fitting.project.bindings import remove_named
+
+        rows = sorted({i.row() for i in self.named.selectedItems()})
+        for r in rows:
+            if r < len(self._named_names):
+                remove_named(self.project, self._named_names[r])
+        self.load(self.win, self.project)
+        self.edited.emit()
+
+    def _remove_all(self):
+        if not self.project.constraints:
+            return
+        ans = QtWidgets.QMessageBox.question(
+            self, "Remove all constraints",
+            f"Remove all {len(self.project.constraints)} constraints? The parameters become free.",
+        )
+        if ans != QtWidgets.QMessageBox.Yes:
+            return
+        self.table.setRowCount(0)
+        self._changed()
 
     def _validate(self):
         names = {full for full, *_ in self.project.iter_parameters(active_only=False)}
@@ -338,7 +479,9 @@ class RefinedPanel(Panel):
             if not p.refine:
                 continue
             local = full.rsplit(".", 1)[-1]
-            if ph is None:
+            if ds is None:
+                where, node = "Project › Named parameters", "constraints"
+            elif ph is None:
                 where, node = f"{ds.name} › Instrument", f"ds:{ds.id}:instr"
             else:
                 sec = S.section_of(local)
@@ -729,9 +872,39 @@ class PhaseOverviewPanel(Panel):
                 "Replacing the CIF discards those edits. Continue?",
             ) != QtWidgets.QMessageBox.Yes:
                 return
-            self.phase.sections.pop("structure_edit", None)
-        self.phase.cif = path
-        self.load(self.win, self.project, self.dataset, self.phase)
+        info = S.structure_info(path)
+        if info is None or not info.ok:
+            QtWidgets.QMessageBox.critical(self, "Cannot read CIF", info.error if info else "File not found")
+            return
+        cur = {k: self.phase.parameters[k].value for k in S.LATTICE if k in self.phase.parameters}
+        keep_cell = False
+        if cur and any(abs(cur[k] - float(info.lattice[k])) > 1e-3 for k in cur):
+            fmt = lambda d: ", ".join(f"{k} {float(d[k]):.4g}" for k in S.LATTICE if k in d)  # noqa: E731
+            box = QtWidgets.QMessageBox(self)
+            box.setWindowTitle("Replace CIF — unit cell")
+            box.setText("Which unit cell should the phase use?")
+            box.setInformativeText(f"New CIF: {fmt(info.lattice)}\nCurrent (refined): {fmt(cur)}")
+            b_new = box.addButton("Cell of the new CIF", QtWidgets.QMessageBox.AcceptRole)
+            b_keep = box.addButton("Keep current cell", QtWidgets.QMessageBox.ActionRole)
+            box.addButton(QtWidgets.QMessageBox.Cancel)
+            box.setDefaultButton(b_new)
+            box.exec()
+            if box.clickedButton() not in (b_new, b_keep):
+                return
+            keep_cell = box.clickedButton() is b_keep
+        from pdf_fitting.project.cif_replace import replace_phase_cif
+
+        summary = replace_phase_cif(
+            self.project, self.dataset, self.phase, path,
+            sites=list(info.sites), lattice=dict(info.lattice), elements=list(info.elements),
+            keep_cell=keep_cell,
+        )
+        if self.win is not None:
+            self.win.statusBar().showMessage(f"CIF replaced: {summary.text()}", 12000)
+            # Tree (site nodes), structure page and plots follow the new CIF.
+            self.win._structure_changed(f"ph:{self.dataset.id}:{self.phase.id}")
+        else:
+            self.load(self.win, self.project, self.dataset, self.phase)
         self.edited.emit()
 
 
@@ -797,15 +970,27 @@ class AtomsPanel(Panel):
             ("occ_min", "Occupancy minimum", "float", (0.0, 1.0, 3), 0.0, "Lower limit for every refined occupancy (per-site Occ Min overrides)."),
             ("occ_max", "Occupancy maximum", "float", (0.0, 1.0, 3), 1.0, "Upper limit for every refined occupancy."),
             ("xyz_max_shift", "Max coordinate shift (Å)", "float", (0.0, 5.0, 3), 0.3, "Largest shift of a refined coordinate from the CIF value (0 = no limit)."),
-            ("biso_by_site", "One Biso per site", "bool", None, False, "Unticked: one Biso per element (recommended for large structures)."),
         ])
         self.limits.edited.connect(self._limits_edited)
-        card = Card("Limits and Biso mode")
+        card = Card("Limits")
         card.add(self.limits)
         self.lay.addWidget(card)
 
         self.biso = ParamSection("Biso per element", "Å²")
         self.biso.edited.connect(self.edited)
+        self.chk_biso_site = QtWidgets.QCheckBox(
+            "Refine Biso per site (each atom of the asymmetric unit has its own Biso)"
+        )
+        self.chk_biso_site.setToolTip(
+            "On: every asymmetric-unit site gets its own Biso (set and refined in the "
+            "Rbiso column of the site table), starting from the current element value; "
+            "the per-element Biso are no longer refined.\n"
+            "Off: one Biso per element.\n"
+            "Atoms sharing one position (mixed sites) use the occupancy-weighted mean of "
+            "their Biso. Per-site Biso is computed on the CPU."
+        )
+        self.chk_biso_site.toggled.connect(self._biso_mode_toggled)
+        self.biso.body_layout.insertWidget(0, self.chk_biso_site)
         self.lay.addWidget(self.biso)
 
         # Anisotropic displacement parameters (β), per site.
@@ -989,9 +1174,14 @@ class AtomsPanel(Panel):
             self._records = list(info.sites) if info and info.ok else []
             elements = info.elements if info and info.ok else []
             params = phase.parameters
-            initial = {k: p.value for k, p in params.items()}
-            refinable = {k: p.refine for k, p in params.items()}
-            bounds = {k: (p.min, p.max) for k, p in params.items() if p.min is not None or p.max is not None}
+            b = self.binder
+            initial = {k: (b.display(k, p) if b and b.is_bound(k) else p.value) for k, p in params.items()}
+            refinable = {k: (bool(b.refine_state(k, p)) if b else p.refine) for k, p in params.items()}
+            bounds = {}
+            for k, p in params.items():
+                src = b.project.named[b.binding(k)[1]] if b and b.binding(k)[0] == "named" else p
+                if src.min is not None or src.max is not None:
+                    bounds[k] = (src.min, src.max)
             use = {k: True for k in params if k.startswith("biso_") and not self._is_element_biso(k, elements)}
             big = len(self._records) > self.MAX_TABLE_SITES
             self.table.setVisible(not big)
@@ -1001,11 +1191,17 @@ class AtomsPanel(Panel):
                 self.table.set_sites([], {}, {}, {}, {})
             else:
                 self.table.set_sites(self._records, initial, refinable, bounds=bounds, use_flags=use)
+                self._mark_bound_cells()
                 # Size the table to its rows (up to ~14 rows, then scroll).
                 rows_h = sum(self.table.rowHeight(r) for r in range(min(self.table.rowCount(), 14)))
                 self.table.setFixedHeight(self.table.horizontalHeader().height() + rows_h + 24)
             self.limits.bind(phase.settings)
-            self.table.set_biso_controls_enabled(bool(phase.settings.get("biso_by_site", False)))
+            per_site = self._biso_is_per_site(params, elements)
+            phase.settings["biso_by_site"] = per_site
+            self.chk_biso_site.blockSignals(True)
+            self.chk_biso_site.setChecked(per_site)
+            self.chk_biso_site.blockSignals(False)
+            self.table.set_biso_controls_enabled(per_site)
 
             for kind, lay, key in (("occ", self.lay_occ, "refine_occ_species"), ("xyz", self.lay_xyz, "refine_xyz_species")):
                 while lay.count():
@@ -1037,10 +1233,123 @@ class AtomsPanel(Panel):
             bnames = [f"biso_{el}" for el in elements]
             existing = [k for k in params if k.startswith("biso_") and self._is_element_biso(k, elements)]
             names = list(dict.fromkeys(existing + bnames))
-            self.biso.set_rows(params, names, candidates=bnames, defaults={n: 0.5 for n in bnames})
+            if per_site:
+                # Per-site mode: the element Biso are not used by the model
+                # (every site has its own), so they are not shown.
+                self.biso.set_rows(params, [], candidates=[], defaults={})
+                self.biso.title_label.setText("Biso per site — set and refine them in the site table above (Biso, Rbiso)")
+            else:
+                self.biso.set_rows(params, names, candidates=bnames, defaults={n: 0.5 for n in bnames})
+                self.biso.title_label.setText("Biso per element")
             self._fill_adp()
         finally:
             self._loading = False
+
+    def _mark_bound_cells(self):
+        """Colour named / derived values; derived ones get no refine box."""
+        from .widgets import BOUND_COLOR, CELL_HELP
+
+        b = self.binder
+        if b is None:
+            return
+        refine_col = {3: 4, 5: 6, 7: 8, 9: 10, 13: 17}
+        self.table.blockSignals(True)
+        try:
+            for r in range(self.table.rowCount()):
+                for col, rcol in refine_col.items():
+                    it = self.table.item(r, col)
+                    if it is None:
+                        continue
+                    key = str(it.data(Qt.UserRole) or "")
+                    if not key:
+                        continue
+                    it.setToolTip(CELL_HELP)
+                    kind, what = b.binding(key)
+                    if not kind:
+                        continue
+                    it.setForeground(QtGui.QColor(BOUND_COLOR))
+                    rit = self.table.item(r, rcol)
+                    if kind == "expr" and rit is not None:
+                        rit.setFlags(Qt.ItemIsEnabled)
+                        rit.setCheckState(Qt.Unchecked)
+                        rit.setToolTip("Derived from its expression; not refined itself.")
+                    elif kind == "named" and rit is not None:
+                        rit.setToolTip(f"Refines the named parameter {what}")
+        finally:
+            self.table.blockSignals(False)
+
+    def _site_biso_keys(self, elements) -> List[tuple]:
+        """[(parameter name, element)] of the per-site Biso of the ASU sites."""
+        element_keys = {str(e).lower() for e in elements}
+        out = []
+        for rec in self._records:
+            key = S_safe(rec.get("label", ""))
+            if not key or key.lower() in element_keys:
+                continue
+            name = f"biso_{key}"
+            if name not in [n for n, _e in out]:
+                out.append((name, rec.get("el", "")))
+        return out
+
+    def _biso_is_per_site(self, params, elements) -> bool:
+        lower = {str(n).lower() for n in params}
+        return any(name.lower() in lower for name, _el in self._site_biso_keys(elements))
+
+    def _biso_mode_toggled(self, on: bool):
+        if self._loading or self.phase is None:
+            return
+        params = self.phase.parameters
+        info = resolve_info(self.project, self.phase)
+        elements = info.elements if info and info.ok else sorted({r.get("el", "") for r in self._records})
+        lc = {str(n).lower(): n for n in params}
+
+        def element_param(el):
+            name = lc.get(f"biso_{str(el).lower()}")
+            return params.get(name) if name else None
+
+        sites = self._site_biso_keys(elements)
+
+        if on:
+            for name, el in sites:
+                if name.lower() in lc:
+                    continue
+                ep = element_param(el)
+                rec = next((r for r in self._records if f"biso_{S_safe(r.get('label', ''))}" == name), {})
+                value = ep.value if ep is not None and ep.value is not None else rec.get("biso", 0.5)
+                try:
+                    value = float(value)
+                except (TypeError, ValueError):
+                    value = 0.5
+                params[name] = Parameter(
+                    value=value,
+                    refine=bool(ep.refine) if ep is not None else False,
+                    min=ep.min if ep is not None else 0.0,
+                    max=ep.max if ep is not None else 10.0,
+                )
+            # The element Biso no longer act on any atom: never refine them.
+            for el in elements:
+                ep = element_param(el)
+                if ep is not None:
+                    ep.refine = False
+        else:
+            by_element: Dict[str, List[Any]] = {}
+            for name, el in sites:
+                real = lc.get(name.lower())
+                if real is None:
+                    continue
+                by_element.setdefault(el, []).append(params.pop(real))
+            for el, removed in by_element.items():
+                values = [float(q.value) for q in removed if q.value is not None]
+                ep = element_param(el)
+                if ep is None:
+                    ep = params.setdefault(f"biso_{el}", Parameter(value=0.5, min=0.0, max=10.0))
+                if values:
+                    ep.value = float(np.mean(values))
+                ep.refine = any(bool(q.refine) for q in removed)
+
+        self.phase.settings["biso_by_site"] = bool(on)
+        self.load(self.win, self.project, self.dataset, self.phase)
+        self.edited.emit()
 
     @staticmethod
     def _is_element_biso(key, elements):
@@ -1052,21 +1361,43 @@ class AtomsPanel(Panel):
             return
         ini, ref, bnd, use = self.table.extract_all()
         params = self.phase.parameters
+        b = self.binder
+        rebind = False
         for k, v in ini.items():
             if k.startswith("biso_") and not use.get(k, False):
                 continue
             p = params.setdefault(k, Parameter())
-            v2 = parse_number(v) if isinstance(v, str) else v
-            p.value = 0.0 if v2 is None else v2
-            p.refine = bool(ref.get(k, False))
+            text = str(v).strip()
+            if b is not None and (b.is_bound(k) or not isinstance(parse_number(text), float)):
+                # Names / "= expression" (or a number replacing one).
+                if text != b.display(k, p):
+                    try:
+                        b.apply(k, p, text)
+                    except ValueError as exc:
+                        QtWidgets.QToolTip.showText(QtGui.QCursor.pos(), str(exc), self.table)
+                    rebind = True
+            else:
+                v2 = parse_number(v) if isinstance(v, str) else v
+                p.value = 0.0 if v2 is None else v2
             lo, hi = None, None
             if k in bnd:
                 parts = [s.strip() for s in str(bnd[k]).split(",", 1)]
                 if len(parts) == 2:
                     lo, hi = parse_number(parts[0]), parse_number(parts[1])
-            p.min = lo if isinstance(lo, float) else None
-            p.max = hi if isinstance(hi, float) else None
+            lo = lo if isinstance(lo, float) else None
+            hi = hi if isinstance(hi, float) else None
+            if b is not None:
+                if b.refine_state(k, p) is not None:
+                    b.set_refine(k, p, bool(ref.get(k, False)))
+                if k in bnd or not b.is_bound(k):
+                    b.set_bounds(k, p, lo, hi)
+            else:
+                p.refine = bool(ref.get(k, False))
+                p.min, p.max = lo, hi
         self.edited.emit()
+        if rebind:
+            # Show the new names / expressions (and their values) in the table.
+            QtCore.QTimer.singleShot(0, lambda: self.load(self.win, self.project, self.dataset, self.phase))
 
     def _element_toggled(self, kind, element, checked):
         if self._loading:
@@ -1089,7 +1420,6 @@ class AtomsPanel(Panel):
         self.phase.settings[key] = ", ".join(e for e, c in self._checks[kind].items() if c.isChecked())
 
     def _limits_edited(self):
-        self.table.set_biso_controls_enabled(bool(self.phase.settings.get("biso_by_site", False)))
         self.edited.emit()
 
 
@@ -1390,14 +1720,9 @@ class ShapePanel(Panel):
         self.edited.emit()
 
     def _run_grid(self):
-        host = self.win.phase_host(self.dataset, self.phase)
-        host.user_session = True  # applying a grid candidate updates the phase
-        host.grid_used = True     # show the CS grid tab in Results
-        self.win.select_node(f"ph:{self.dataset.id}:{self.phase.id}:results")
-        try:
-            host.win.run_cs_grid_search()
-        except Exception as exc:  # noqa: BLE001
-            QtWidgets.QMessageBox.warning(self, "Grid search failed", str(exc))
+        # Same path as the toolbar "Refine grid search": live candidate count,
+        # falling best Rwp and best fit in the project window.
+        self.win.run_grid_search(self.dataset, self.phase)
 
 
 class SaxsPanel(Panel):
@@ -1436,6 +1761,11 @@ class ResultsPanel(Panel):
         self.tabs.addTab(self.classic_page, "Warren · size · local trends · shape factors")
         self.p_hist = MplPlot()
         self.tabs.addTab(self.p_hist, "Parameter history")
+        from .grid_results import TopasGridResults
+
+        self.grid_results = TopasGridResults()
+        self.tabs.addTab(self.grid_results, "Grid search")
+        self.tabs.setTabVisible(self.tabs.indexOf(self.grid_results), False)
         self.tabs.setMinimumHeight(620)
         self.lay.addWidget(self.tabs, 1)
         self._host = None
@@ -1456,12 +1786,43 @@ class ResultsPanel(Panel):
                         break
             self.classic_layout.addWidget(tabs, 1)
             tabs.setVisible(True)
-        # CS grid results only after a grid search was run for this phase.
+        # Grid-search results: classic explorer (crystallite / stacking grids)
+        # or the TOPAS grid tab. Restored from the project after a reopen.
+        saved = (phase.sections or {}).get("grid_results") or {}
+        explorer = getattr(host.win, "cs_results_explorer", None)
+        if saved.get("kind") == "cs" and explorer is not None and not getattr(explorer, "results", None):
+            try:
+                host.win._cs_results = [dict(r) for r in saved.get("rows") or []]
+                explorer.set_results(host.win._cs_results)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[PROJECT] could not restore the grid results: {exc}")
+        has_cs = bool(getattr(host, "grid_used", False)) or bool(getattr(explorer, "results", None))
         for i in range(tabs.count()):
             if tabs.tabText(i) == "CS grid":
-                tabs.setTabVisible(i, bool(getattr(host, "grid_used", False)))
+                tabs.setTabVisible(i, has_cs)
+                self._cs_tab = i
+        has_topas = saved.get("kind") == "topas" and bool(saved.get("rows"))
+        gi = self.tabs.indexOf(self.grid_results)
+        self.tabs.setTabVisible(gi, has_topas)
+        if has_topas:
+            self.grid_results.set_data(saved, (win._grid_curves or {}).get(phase.id), dataset.id)
+            self.grid_results.on_apply = lambda row, d=dataset, p=phase: win.apply_grid_point(d, p, row)
+        self._has_cs = has_cs
         win.push_phase_result(dataset, phase)
         self._plot_history(win, dataset, phase)
+
+    def show_grid_tab(self):
+        """Bring the grid-search results to the front."""
+        gi = self.tabs.indexOf(self.grid_results)
+        if self.tabs.isTabVisible(gi):
+            self.tabs.setCurrentIndex(gi)
+            return
+        if getattr(self, "_has_cs", False) and self._host is not None:
+            self.tabs.setCurrentIndex(self.tabs.indexOf(self.classic_page))
+            tabs = self._host.output_tabs
+            for i in range(tabs.count()):
+                if tabs.tabText(i) == "CS grid":
+                    tabs.setCurrentIndex(i)
 
     def _plot_history(self, win, dataset, phase):
         ax = self.p_hist.ax

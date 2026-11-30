@@ -22,7 +22,9 @@ numerical kernels.
   constraints and thermal ellipsoids
 - Esds and correlation matrix of refined parameters (optional)
 - Free-peak fit and peak-width analysis per crystallographic direction
-- Deterministic and stochastic (Markov) layer stacking and stacking faults
+- Deterministic and stochastic (Markov) layer stacking and stacking faults,
+  with layer types, DIFFaX/TOPAS-style transitions, and a TOPAS-compatible
+  bulk mode
 - Optional NVIDIA GPU acceleration (CuPy/CUDA)
 - PDF calculation from CIF and other pymatgen-supported structure files
 - Conventional periodic-crystal PDF fitting

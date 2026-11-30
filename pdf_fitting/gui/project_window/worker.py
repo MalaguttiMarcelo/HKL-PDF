@@ -101,15 +101,18 @@ def _truthy(v) -> bool:
 
 
 class ProjectWorker(QtCore.QObject):
-    """mode "calculate" or "refine". Works on a deep copy of the project."""
+    """mode "calculate", "refine", "esd" or "topas_scan" (with ``scan``). Works on a deep copy of the project."""
 
     status = QtCore.Signal(str)
     progress = QtCore.Signal(dict)
     finished = QtCore.Signal(dict)
     failed = QtCore.Signal(str)
+    scan_point = QtCore.Signal(dict)
+    scan_started = QtCore.Signal(dict)   # {"point", "total", "grid"} before each grid point
 
-    def __init__(self, project: Project, mode: str = "refine", parent=None):
+    def __init__(self, project: Project, mode: str = "refine", parent=None, scan: Optional[Dict[str, Any]] = None):
         super().__init__(parent)
+        self.scan = scan
         self.project = copy.deepcopy(project)
         self.project.path = project.path
         self.mode = mode
@@ -142,6 +145,171 @@ class ProjectWorker(QtCore.QObject):
         except Exception as exc:  # noqa: BLE001
             return {"message": f"esd calculation failed: {exc}"}
 
+    def _make_engine(self, pm, initial, refinable, bounds):
+        """FitEngine on ``pm`` starting from ``initial`` (live progress to the window)."""
+        from pdf_fitting.fit_engine import FitEngine
+
+        config = {
+            "initial": dict(initial),
+            "refinable": dict(refinable),
+            "bounds": dict(bounds),
+            # Every evaluation reports progress; the window throttles redraws.
+            "refinement": {
+                "progress_every_nfev": 1,
+                **self.project.refinement,
+                # Curves for the live fit plot (sent at most every 0.5 s).
+                "update_pdf_during_refinement": True,
+            },
+            "constraints": dict(self.project.constraints),
+            "named_parameters": list(self.project.named),
+            "r_max": pm.r_max,
+        }
+
+        def on_progress(payload):
+            params = payload.get("params") or {}
+            fractions = {}
+            for e in pm.datasets:
+                try:
+                    fractions[e.dataset.id] = pm.phase_fractions(params, e)
+                except Exception:
+                    pass
+            small = {
+                "nfev": int(payload.get("nfev", 0)),
+                "stage": payload.get("stage", ""),
+                "rwp": float(payload.get("rwp", np.nan)),
+                "best_rwp": float(payload.get("best_rwp", np.nan)),
+                "elapsed_s": float(payload.get("elapsed_s", 0.0)),
+                "fractions": fractions,
+                "params": dict(params),
+            }
+            now = time.perf_counter()
+            if "r" in payload and "G_fit" in payload and now - self._last_curves >= 0.5:
+                self._last_curves = now
+                curves = {}
+                t = np.asarray(payload["r"], float)
+                g_exp = np.asarray(payload["G_exp"], float)
+                g_fit = np.asarray(payload["G_fit"], float)
+                for e, mask, r_real in pm.split_virtual(t):
+                    curves[e.dataset.id] = (r_real, g_exp[mask], g_fit[mask])
+                small["curves"] = curves
+            cost = float(payload.get("cost", np.inf))
+            if self._best is None or cost < self._best["cost"]:
+                self._best = {"cost": cost, "params": dict(params)}
+            self.progress.emit(small)
+
+        engine = FitEngine(
+            pm.r_exp,
+            pm.G_exp,
+            pm,
+            config,
+            progress_callback=on_progress,
+            stop_event=self.stop_event,
+        )
+        return engine, config
+
+    def _run_topas_scan(self, pm, initial, refinable, bounds, t0):
+        """
+        TOPAS num_runs over a #list grid: for every grid point (Run_Number) of
+        one TOPAS-stacking phase, refine from the same starting values (or
+        only calculate) and record Rwp. The summary is the best point.
+        """
+        from pdf_fitting.fit_engine import FitStopped
+
+        scan = dict(self.scan or {})
+        targets = [
+            pe for e in pm.datasets for pe in e.phases
+            if pe.phase.id == scan.get("phase") and getattr(pe.model, "is_topas_stacking", False)
+        ]
+        if not targets:
+            raise ValueError("The phase does not use the TOPAS stacking model.")
+        tm = targets[0].model.topas_model
+        # A point is a #list Run_Number ({"run_number": k}, or a bare int) and/or
+        # fixed prm values ({"set": {"P_alt": 0.7}}); fixed prms are not refined.
+        points = [p if isinstance(p, dict) else {"run_number": int(p)} for p in scan.get("points") or []]
+        refine = bool(scan.get("refine", True))
+        phase_id = scan.get("phase")
+        rows = []
+        best = None
+        for i, point in enumerate(points):
+            if self.stop_event.is_set():
+                break
+            k = point.get("run_number")
+            if k is not None:
+                for pe in targets:
+                    pe.model.run_number = int(k)
+            fixed = dict(point.get("set") or {})
+            init = dict(initial)
+            ref = dict(refinable)
+            for full in init:
+                parts = str(full).split(".")
+                if len(parts) == 3 and parts[1] == phase_id and parts[2] in fixed:
+                    init[full] = float(fixed[parts[2]])
+                    ref[full] = False
+            grid = {}
+            if k is not None:
+                vals = tm.values(run_number=int(k))
+                grid.update({name: float(vals[name]) for name in tm.list_driven_prms() if name in vals})
+            grid.update({n: float(v) for n, v in fixed.items()})
+            self.status.emit(f"Grid point {i + 1}/{len(points)}: " + ", ".join(f"{n} = {v:g}" for n, v in grid.items()))
+            self.scan_started.emit({"point": i, "total": len(points), "grid": dict(grid)})
+            stopped = False
+            if refine and any(ref.values()):
+                self._best = None
+                engine, _config = self._make_engine(pm, init, ref, bounds)
+                try:
+                    result = engine.run_refinement()
+                    final = result if isinstance(result, dict) else dict(getattr(result, "params", {}) or {})
+                except FitStopped:
+                    stopped = True
+                    final = dict((self._best or {}).get("params") or init)
+            else:
+                final = dict(init)
+            final = {**init, **final}
+            out = pm.evaluate(final)
+            rwp = _rwp(pm.G_exp, out["G_r"])
+            curves = {}
+            try:
+                t = np.asarray(pm.r_exp, float)
+                g_exp = np.asarray(pm.G_exp, float)
+                g_fit = np.asarray(out["G_r"], float)
+                for e, mask, r_real in pm.split_virtual(t):
+                    curves[e.dataset.id] = (np.asarray(r_real, np.float32).tolist(),
+                                            g_exp[mask].astype(np.float32).tolist(),
+                                            g_fit[mask].astype(np.float32).tolist())
+            except Exception:  # noqa: BLE001
+                curves = {}
+            row = {"run_number": i if k is None else int(k), "point": i, "rwp": rwp, "grid": grid, "curves": curves,
+                   "params": dict(final), "stopped": stopped, "list_run": k,
+                   "fixed": [f for f in init if f.split(".")[-1] in fixed and f.split(".")[1:2] == [phase_id]]}
+            rows.append(row)
+            self.scan_point.emit({k2: v for k2, v in row.items() if k2 != "params"})
+            if (best is None or rwp < best["rwp"]) and not stopped:
+                best = row
+        if best is None and rows:
+            best = min(rows, key=lambda x: x["rwp"])
+        if best is None:
+            self.finished.emit({"mode": "topas_scan", "scan": [], "rwp": float("nan"), "datasets": [],
+                                "elapsed_s": time.perf_counter() - t0})
+            return
+        if best.get("list_run") is not None:
+            for pe in targets:
+                pe.model.run_number = int(best["list_run"])
+        self.status.emit(f"Evaluating the best grid point ({best['run_number']})…")
+        summary = summarize_result(pm, best["params"], self.project.refinement, self.status.emit)
+        summary.update(
+            mode="topas_scan",
+            scan=[{k2: v for k2, v in r.items() if k2 != "curves"} for r in rows],
+            best_run_number=best["run_number"],
+            best_list_run=best.get("list_run"),
+            # grid prms: written back, and left unflagged (they are grid-searched)
+            refinable={**dict(refinable), **{f: False for f in best.get("fixed") or []}},
+            scan_phase=scan.get("phase"),
+            scan_refined=refine,
+            stopped=self.stop_event.is_set(),
+            elapsed_s=time.perf_counter() - t0,
+        )
+        self.finished.emit(summary)
+
     def stop(self):
         self.stop_event.set()
 
@@ -158,6 +326,13 @@ class ProjectWorker(QtCore.QObject):
             )
             initial, refinable, bounds = self.project.flat_tables()
 
+            # Calculate and esd evaluate `initial` directly; derive constrained
+            # parameters first so they see the same model as a refinement.
+            if self.project.constraints:
+                from pdf_fitting.fit_engine import apply_constraints
+
+                initial = apply_constraints(dict(initial), self.project.constraints)
+
             if self.mode == "calculate":
                 self.status.emit("Calculating G(r)…")
                 summary = summarize_result(pm, initial, self.project.refinement, self.status.emit)
@@ -165,63 +340,13 @@ class ProjectWorker(QtCore.QObject):
                 self.finished.emit(summary)
                 return
 
-            from pdf_fitting.fit_engine import FitEngine, FitStopped
+            from pdf_fitting.fit_engine import FitStopped
 
-            config = {
-                "initial": dict(initial),
-                "refinable": dict(refinable),
-                "bounds": dict(bounds),
-                # Every evaluation reports progress; the window throttles redraws.
-                "refinement": {
-                    "progress_every_nfev": 1,
-                    **self.project.refinement,
-                    # Curves for the live fit plot (sent at most every 0.5 s).
-                    "update_pdf_during_refinement": True,
-                },
-                "constraints": dict(self.project.constraints),
-                "r_max": pm.r_max,
-            }
+            if self.mode == "topas_scan":
+                self._run_topas_scan(pm, initial, refinable, bounds, t0)
+                return
 
-            def on_progress(payload):
-                params = payload.get("params") or {}
-                fractions = {}
-                for e in pm.datasets:
-                    try:
-                        fractions[e.dataset.id] = pm.phase_fractions(params, e)
-                    except Exception:
-                        pass
-                small = {
-                    "nfev": int(payload.get("nfev", 0)),
-                    "stage": payload.get("stage", ""),
-                    "rwp": float(payload.get("rwp", np.nan)),
-                    "best_rwp": float(payload.get("best_rwp", np.nan)),
-                    "elapsed_s": float(payload.get("elapsed_s", 0.0)),
-                    "fractions": fractions,
-                    "params": dict(params),
-                }
-                now = time.perf_counter()
-                if "r" in payload and "G_fit" in payload and now - self._last_curves >= 0.5:
-                    self._last_curves = now
-                    curves = {}
-                    t = np.asarray(payload["r"], float)
-                    g_exp = np.asarray(payload["G_exp"], float)
-                    g_fit = np.asarray(payload["G_fit"], float)
-                    for e, mask, r_real in pm.split_virtual(t):
-                        curves[e.dataset.id] = (r_real, g_exp[mask], g_fit[mask])
-                    small["curves"] = curves
-                cost = float(payload.get("cost", np.inf))
-                if self._best is None or cost < self._best["cost"]:
-                    self._best = {"cost": cost, "params": dict(params)}
-                self.progress.emit(small)
-
-            engine = FitEngine(
-                pm.r_exp,
-                pm.G_exp,
-                pm,
-                config,
-                progress_callback=on_progress,
-                stop_event=self.stop_event,
-            )
+            engine, config = self._make_engine(pm, initial, refinable, bounds)
             if self.mode == "esd":
                 # esds at the current values, no refinement.
                 summary = summarize_result(pm, initial, self.project.refinement, self.status.emit)

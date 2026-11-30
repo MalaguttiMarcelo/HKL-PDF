@@ -79,11 +79,21 @@ The implemented variance is
 
 $$
 \sigma_{\mathrm{PAH}}^2 =
-I_{hkl}
+\bar C_{hkl}
 \left(
 a_{\mathrm{PAH}}L+b_{\mathrm{PAH}}L^2
-\right).
+\right),
 $$
+
+where $\bar C_{hkl}$ is the same direction factor as in the Wilkens model.
+
+## Which direction?
+
+Each shell carries the reciprocal-lattice vector $(hkl)$ parallel to its
+pair vector, $\mathbf{h}=\mathbf{G}\mathbf{u}$ reduced to integers. This is
+the direction used in the contrast factor. It equals the direct direction
+$[uvw]$ of the pair only in cubic cells. See
+[Model equations](equations.md#notation).
 
 ## Warren plot
 

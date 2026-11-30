@@ -31,6 +31,49 @@ from .theme import apply_theme, tokens, watch_scheme
 from .widgets import scroll_page
 
 APP_NAME = "HKL-PDF"
+
+
+class ElidedLabel(QtWidgets.QLabel):
+    """
+    A one-line label that shortens its text with "…" when space is short,
+    instead of forcing the window (and its toolbar) to make room for it.
+    The full text is kept in the tooltip.
+    """
+
+    def __init__(self, text: str = "", parent=None, *, minimum_width: int = 40):
+        super().__init__(parent)
+        self._full_text = ""
+        self._minimum_width = int(minimum_width)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Preferred)
+        self.setText(text)
+
+    def setText(self, text) -> None:  # noqa: N802 (Qt naming)
+        self._full_text = str(text or "")
+        self.setToolTip(self._full_text)
+        self._update_elided()
+        self.updateGeometry()
+
+    def text(self) -> str:  # noqa: N802
+        return self._full_text
+
+    def sizeHint(self) -> QtCore.QSize:  # noqa: N802
+        hint = super().sizeHint()
+        margins = self.contentsMargins()
+        width = self.fontMetrics().horizontalAdvance(self._full_text) + margins.left() + margins.right() + 12
+        return QtCore.QSize(width, hint.height())
+
+    def minimumSizeHint(self) -> QtCore.QSize:  # noqa: N802
+        return QtCore.QSize(self._minimum_width, super().minimumSizeHint().height())
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._update_elided()
+
+    def _update_elided(self) -> None:
+        margins = self.contentsMargins()
+        available = max(0, self.width() - margins.left() - margins.right() - 12)
+        elided = self.fontMetrics().elidedText(self._full_text, Qt.ElideMiddle, available)
+        super().setText(elided)
 PROJECT_FILTER = "HKL-PDF project (*.hklpdf.json *.json);;Legacy input (*.inp);;All files (*)"
 
 SECTION_ITEMS = (
@@ -40,10 +83,33 @@ SECTION_ITEMS = (
     ("micro", "Microstructure"),
     ("dyn", "Local dynamics"),
     ("shape", "Shape & stacking"),
+    ("topas", "TOPAS stacking (bulk)"),
     ("saxs", "SAXS"),
     ("peaks", "Peak widths (free fit)"),
     ("results", "Results"),
 )
+
+MODEL_KIND_TEXT = {
+    "topas": "TOPAS supercell stacking (bulk)",
+    "shape": "finite crystallite / stacking (Shape & stacking)",
+    "cif": "the periodic CIF structure (no shape or stacking model)",
+}
+
+
+def phase_model_kind(ph) -> str:
+    """Which model computes the phase, in the order of model_factory: 'topas', 'shape' or 'cif'."""
+    sections = getattr(ph, "sections", {}) or {}
+    topas = sections.get("topas_stacking") or {}
+    if topas.get("enabled") and topas.get("model"):
+        return "topas"
+    shape = sections.get("crystallite_shape") or {}
+    stacking = sections.get("layer_stacking") or {}
+    enabled = stacking.get("enabled", False)
+    if isinstance(enabled, str):
+        enabled = enabled.strip().lower() in ("1", "true", "yes", "on")
+    if str(shape.get("mode", "conventional") or "conventional").strip().lower() != "conventional" or enabled:
+        return "shape"
+    return "cif"
 
 
 class ProgressCanvas(QtWidgets.QFrame):
@@ -60,12 +126,18 @@ class ProgressCanvas(QtWidgets.QFrame):
         self.lbl_info = QtWidgets.QLabel("No refinement in this session yet. Press Refine (F6): the progress appears here.")
         self.lbl_info.setObjectName("muted")
         top.addWidget(self.lbl_info, 1)
-        top.addWidget(QtWidgets.QLabel("Weight fractions of"))
+        self.lbl_frac = QtWidgets.QLabel("Weight fractions of")
+        top.addWidget(self.lbl_frac)
         self.combo_ds = QtWidgets.QComboBox()
         self.combo_ds.setToolTip("Dataset whose phase fractions are shown")
         self.combo_ds.currentIndexChanged.connect(lambda _i: self.redraw())
         top.addWidget(self.combo_ds)
         lay.addLayout(top)
+        # Grid search: points done / total.
+        self.grid_bar = QtWidgets.QProgressBar()
+        self.grid_bar.setTextVisible(True)
+        self.grid_bar.setVisible(False)
+        lay.addWidget(self.grid_bar)
         self.fig = Figure(figsize=(9, 4), constrained_layout=True)
         self.canvas = FigureCanvas(self.fig)
         lay.addWidget(self.canvas, 1)
@@ -77,7 +149,88 @@ class ProgressCanvas(QtWidgets.QFrame):
         self.rwp: List[tuple] = []
         self.frac: Dict[str, Dict[str, List[tuple]]] = {}
         self.names: Dict[str, Dict[str, str]] = {}
+        # Continuous evaluation counter and best Rwp of the whole run: every
+        # refinement stage restarts its own nfev and "best", which made the
+        # curve jump back (zig-zags).
+        self._evaluations = 0
+        self._last_nfev = None
+        self._best = float("inf")
+        self.grid = None
+        self._show_grid_widgets(False)
         self.redraw()
+
+    # ---------------------------------------------------------- grid search
+    def _show_grid_widgets(self, on: bool):
+        self.grid_bar.setVisible(on)
+        self.lbl_frac.setVisible(not on)
+        self.combo_ds.setVisible(not on)
+
+    def start_grid(self, grids: List[Dict[str, float]]):
+        """Grid-search mode: the right plot becomes the Rwp map of the grid points."""
+        names = []
+        for g in grids:
+            for n in g:
+                if n not in names:
+                    names.append(n)
+        self.grid = {"names": names, "points": [dict(g) for g in grids],
+                     "rwp": [float("nan")] * len(grids), "current": None, "finished": False}
+        self.grid_bar.setRange(0, max(len(grids), 1))
+        self.grid_bar.setValue(0)
+        self._show_grid_widgets(True)
+        self._grid_text()
+        self.redraw()
+
+    def grid_started(self, i: int, grid: Optional[Dict[str, float]] = None):
+        if not self.grid:
+            return
+        if grid and 0 <= i < len(self.grid["points"]):
+            self.grid["points"][i] = dict(grid)
+        self.grid["current"] = i
+        self._grid_text()
+        self.redraw()
+
+    def grid_done(self, i: int, rwp: float, grid: Optional[Dict[str, float]] = None):
+        if not self.grid or not 0 <= i < len(self.grid["rwp"]):
+            return
+        if grid:
+            self.grid["points"][i] = dict(grid)
+        self.grid["rwp"][i] = float(rwp)
+        self.grid["current"] = None
+        self._grid_text()
+        self.redraw()
+
+    def grid_finished(self):
+        if self.grid:
+            self.grid["current"] = None
+            self.grid["finished"] = True
+            self._grid_text()
+            self.redraw()
+
+    @staticmethod
+    def _fmt_grid(g: Dict[str, float]) -> str:
+        return ", ".join(f"{n} = {v:g}" for n, v in g.items())
+
+    def _grid_text(self):
+        g = self.grid
+        total = len(g["rwp"])
+        done = sum(1 for v in g["rwp"] if v == v)
+        self.grid_bar.setValue(done)
+        self.grid_bar.setFormat(f"Grid search: {done} of {total} grid points done (%p %)")
+        parts = []
+        if g["current"] is not None:
+            parts.append(f"Running grid point {g['current'] + 1} of {total} ({self._fmt_grid(g['points'][g['current']])})")
+        elif g["finished"]:
+            parts.append(f"Grid search finished: {done} of {total} grid points")
+        if done:
+            k = int(np.nanargmin(np.array(g["rwp"], float)))
+            parts.append(f"best Rwp {g['rwp'][k]:.2f} % at {self._fmt_grid(g['points'][k])}")
+        self.lbl_info.setText(" · ".join(parts) or f"Grid search: {total} grid points")
+
+    def _draw_grid(self, ax, t):
+        from .grid_results import draw_grid_map
+
+        g = self.grid
+        self._cbar = draw_grid_map(self.fig, ax, g["points"], g["rwp"], current=g["current"])
 
     def set_datasets(self, project: Project):
         current = self.combo_ds.currentData()
@@ -92,14 +245,47 @@ class ProgressCanvas(QtWidgets.QFrame):
         self._order = {ds.id: [ph.id for ph in ds.phases] for ds in project.datasets}
 
     def add(self, nfev: int, rwp: float, fractions: Dict[str, Dict[str, Dict[str, float]]]):
+        """
+        Add one progress report. x is a run-wide evaluation counter (a new
+        stage restarting its nfev continues the axis); y is the best Rwp of
+        the whole run, so the curve never goes up.
+        """
+        try:
+            nfev = int(nfev)
+        except (TypeError, ValueError):
+            nfev = None
+
+        if nfev is None or self._last_nfev is None or nfev <= self._last_nfev:
+            # First report, or a new stage that restarted its counter.
+            step = 1 if nfev is None or self._last_nfev is None else max(1, nfev)
+        else:
+            step = nfev - self._last_nfev
+        self._last_nfev = nfev
+        self._evaluations += step
+        x = self._evaluations
+
+        try:
+            rwp = float(rwp)
+        except (TypeError, ValueError):
+            rwp = float("nan")
+
         if math.isfinite(rwp):
-            self.rwp.append((nfev, rwp))
+            self._best = min(self._best, rwp)
+        if math.isfinite(self._best):
+            self.rwp.append((x, self._best))
         for ds_id, phases in (fractions or {}).items():
             for pid, f in phases.items():
-                self.frac.setdefault(ds_id, {}).setdefault(pid, []).append((nfev, f.get("weight_fraction", np.nan)))
+                self.frac.setdefault(ds_id, {}).setdefault(pid, []).append((x, f.get("weight_fraction", np.nan)))
 
     def redraw(self):
         t = tokens()
+        cb = getattr(self, "_cbar", None)
+        if cb is not None:
+            try:
+                cb.remove()
+            except Exception:  # noqa: BLE001
+                pass
+            self._cbar = None
         self.fig.set_facecolor(t["base"])
         for ax in (self.ax_rwp, self.ax_frac):
             ax.clear()
@@ -114,7 +300,12 @@ class ProgressCanvas(QtWidgets.QFrame):
             x, y = zip(*self.rwp)
             self.ax_rwp.plot(x, y, color="#1d4ed8", lw=1.6)
             self.ax_rwp.text(0.98, 0.92, f"{y[-1]:.2f} %", transform=self.ax_rwp.transAxes, ha="right", fontsize=12, fontweight="bold", color=t["text"])
-            self.lbl_info.setText(f"Start {y[0]:.2f} %  →  best {min(y):.2f} %  after {x[-1]} evaluations")
+            if not self.grid:
+                self.lbl_info.setText(f"Start {y[0]:.2f} %  →  best {min(y):.2f} %  after {x[-1]} evaluations")
+        if self.grid:
+            self._draw_grid(self.ax_frac, t)
+            self.canvas.draw_idle()
+            return
         ds_id = self.combo_ds.currentData()
         order = getattr(self, "_order", {}).get(ds_id, [])
         for pid, pts in (self.frac.get(ds_id) or {}).items():
@@ -150,6 +341,10 @@ class ProjectWindow(QtWidgets.QMainWindow):
         # Hidden classic windows lending their plots / builders (see legacy_bridge).
         self._ds_hosts: Dict[str, Any] = {}
         self._ph_hosts: Dict[str, Any] = {}
+        # Grid searches: fitted curves of every TOPAS grid point (session only;
+        # the rows are saved in phase.sections["grid_results"]).
+        self._grid_curves: Dict[str, Dict[int, Any]] = {}
+        self._scan_phase_id: Optional[str] = None
         self._gen = 0              # increments whenever the project changes
         self._host_gen: Dict[int, int] = {}
         self._result_version = 0
@@ -196,9 +391,11 @@ class ProjectWindow(QtWidgets.QMainWindow):
         app_lbl = QtWidgets.QLabel(APP_NAME)
         app_lbl.setStyleSheet("font-weight:700;font-size:14px;")
         hl.addWidget(app_lbl)
-        self.lbl_project = QtWidgets.QLabel()
+        # Long project / file names are shortened ("…"), never hiding the
+        # toolbar; the full name is in the tooltip.
+        self.lbl_project = ElidedLabel(minimum_width=60)
         self.lbl_project.setObjectName("muted")
-        hl.addWidget(self.lbl_project)
+        hl.addWidget(self.lbl_project, 1)
 
         self.toolbar = QtWidgets.QToolBar()
         self.toolbar.setIconSize(QtCore.QSize(16, 16))
@@ -215,32 +412,40 @@ class ProjectWindow(QtWidgets.QMainWindow):
         self.act_refine = self._action("Refine", self.refine, "F6", st.standardIcon(QtWidgets.QStyle.SP_MediaPlay))
         self.act_stop = self._action("Stop", self.stop, "Esc", st.standardIcon(QtWidgets.QStyle.SP_MediaStop))
         self.act_stop.setEnabled(False)
+        self.act_grid = self._action("Grid search", lambda: self.run_grid_search(), None, st.standardIcon(QtWidgets.QStyle.SP_MediaSeekForward))
+        self.act_grid.setEnabled(False)
         for a in (self.act_add_ds, self.act_add_ph, self.act_import_ph):
             self.toolbar.addAction(a)
-        self.toolbar.addSeparator()
-        for a in (self.act_calc, self.act_refine, self.act_stop):
-            self.toolbar.addAction(a)
-        # Let the toolbar shrink (Qt adds an overflow » button) so the window
-        # can always be maximized, whatever the screen size.
+        # The "add" toolbar may shrink (Qt adds an overflow » button) so the
+        # window can always be maximized, whatever the screen size.
         self.toolbar.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
-        self.toolbar.setMinimumWidth(160)
+        self.toolbar.setMinimumWidth(60)
         hl.addWidget(self.toolbar, 1)
 
-        self.chip_state = QtWidgets.QLabel("Ready")
+        # Calculate / Refine / Stop are never hidden.
+        self.run_toolbar = QtWidgets.QToolBar()
+        self.run_toolbar.setIconSize(QtCore.QSize(16, 16))
+        self.run_toolbar.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        for a in (self.act_calc, self.act_refine, self.act_grid, self.act_stop):
+            self.run_toolbar.addAction(a)
+        self.run_toolbar.setSizePolicy(QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Preferred)
+        hl.addWidget(self.run_toolbar, 0)
+
+        # The state chip always keeps room for "Calculating…" / "Refining…";
+        # longer progress text is shortened with "…".
+        self.chip_state = ElidedLabel("Ready", minimum_width=120)
         self.chip_state.setObjectName("chip")
         self.chip_rwp = QtWidgets.QLabel("Rwp —")
         self.chip_rwp.setObjectName("chip")
-        self.chip_refined = QtWidgets.QLabel()
+        self.chip_rwp.setSizePolicy(QtWidgets.QSizePolicy.Minimum, QtWidgets.QSizePolicy.Maximum)
+        self.chip_refined = ElidedLabel(minimum_width=40)
         self.chip_refined.setObjectName("chip")
-        self.chip_backend = QtWidgets.QLabel()
+        self.chip_backend = ElidedLabel(minimum_width=40)
         self.chip_backend.setObjectName("chip")
-        # Chips keep their natural size but may shrink (never below 40 px)
-        # so the window can still be maximized on small screens.
-        for w in (self.chip_state, self.chip_rwp, self.chip_refined, self.chip_backend, self.lbl_project):
-            w.setSizePolicy(QtWidgets.QSizePolicy.Maximum, QtWidgets.QSizePolicy.Maximum)
-            w.setMinimumWidth(40)
-        for c in (self.chip_state, self.chip_rwp, self.chip_refined, self.chip_backend):
-            hl.addWidget(c)
+        hl.addWidget(self.chip_state, 0)
+        hl.addWidget(self.chip_rwp, 0)
+        hl.addWidget(self.chip_refined, 0)
+        hl.addWidget(self.chip_backend, 0)
         self.progress_canvas = ProgressCanvas()
         root.addWidget(header)
 
@@ -308,6 +513,9 @@ class ProjectWindow(QtWidgets.QMainWindow):
             "saxs": P.SaxsPanel(),
             "results": P.ResultsPanel(),
         }
+        from .topas_page import TopasStackPanel
+
+        self.panels["topas"] = TopasStackPanel()
         from .structure_page import StructurePanel
 
         self.panels["structure"] = StructurePanel()
@@ -547,8 +755,11 @@ class ProjectWindow(QtWidgets.QMainWindow):
                 ph_item = add(ds_item, label, f"ph:{ds.id}:{ph.id}", self._count(ph.parameters), color=P.phase_color(i))
                 if not ph.active:
                     ph_item.setForeground(0, QtGui.QColor("#9ca3af"))
+                kind = phase_model_kind(ph)
+                ph_item.setToolTip(0, f"Model: {MODEL_KIND_TEXT[kind]}")
                 for sec, text in SECTION_ITEMS:
-                    add(ph_item, text, f"ph:{ds.id}:{ph.id}:{sec}", self._section_count(ph, sec) if sec not in ("results", "structure", "peaks") else 0)
+                    item = add(ph_item, text, f"ph:{ds.id}:{ph.id}:{sec}", self._section_count(ph, sec) if sec not in ("results", "structure", "peaks") else 0)
+                    self._mark_model_item(item, sec, text, kind)
             if first_build or f"ds:{ds.id}" in expanded:
                 ds_item.setExpanded(True)
         for item in self._tree_items():
@@ -557,6 +768,31 @@ class ProjectWindow(QtWidgets.QMainWindow):
             if item.data(0, Qt.UserRole) == self.current_node:
                 self.tree.setCurrentItem(item)
         self.tree.blockSignals(False)
+
+    @staticmethod
+    def _mark_model_item(item, sec: str, text: str, kind: str):
+        """★ on the model page the phase uses; the unused model page is greyed."""
+        if sec not in ("shape", "topas"):
+            return
+        if sec == kind:
+            item.setText(0, f"★ {text}")
+            item.setForeground(0, QtGui.QColor(tokens()["accent"]))
+            item.setToolTip(0, f"This phase is computed with this model ({MODEL_KIND_TEXT[kind]}).")
+        else:
+            item.setText(0, text)
+            item.setForeground(0, QtGui.QColor("#9ca3af"))
+            item.setToolTip(0, f"Not used: the phase is computed with {MODEL_KIND_TEXT[kind]}.")
+
+    def _refresh_model_markers(self):
+        for item in self._tree_items():
+            parts = (item.data(0, Qt.UserRole) or "").split(":")
+            if parts[0] != "ph" or len(parts) != 4 or parts[3] not in ("shape", "topas"):
+                continue
+            try:
+                ph = self.project.dataset(parts[1]).phase(parts[2])
+            except KeyError:
+                continue
+            self._mark_model_item(item, parts[3], dict(SECTION_ITEMS)[parts[3]], phase_model_kind(ph))
 
     def _tree_items(self):
         """All tree items as a list (no QTreeWidgetItemIterator, see rebuild_tree)."""
@@ -570,6 +806,305 @@ class ProjectWindow(QtWidgets.QMainWindow):
         for i in range(self.tree.topLevelItemCount()):
             walk(self.tree.topLevelItem(i))
         return out
+
+    # ------------------------------------------------------------------
+    # Grid-search models
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def phase_uses_grid_search(ph: Phase) -> bool:
+        """
+        True when the phase can only be refined by a grid search: a finite
+        crystallite with a shape grid, a stacking spacing / lateral grid, or
+        a P(alternate) grid.
+        """
+        sections = getattr(ph, "sections", {}) or {}
+        if phase_model_kind(ph) == "topas":
+            # The TOPAS model replaces the builder model: only its #list scan counts.
+            return ProjectWindow.topas_scan_points(ph) is not None
+        shape = sections.get("crystallite_shape") or {}
+        stacking = sections.get("layer_stacking") or {}
+        search = sections.get("stacking_search") or {}
+
+        def text(mapping, key, default=""):
+            return str(mapping.get(key, default) or default).strip().lower()
+
+        def flag(mapping, key):
+            value = mapping.get(key, False)
+            if isinstance(value, str):
+                return value.strip().lower() in ("1", "true", "yes", "on")
+            return bool(value)
+
+        if text(shape, "mode", "conventional") != "finite_shape":
+            return False
+
+        if text(shape, "search_mode", "predefined") == "grid_search":
+            return True
+
+        if flag(stacking, "enabled"):
+            if flag(stacking, "p_grid_enabled") and text(stacking, "model") in (
+                "correlated_ab_disorder",
+                "markov",
+                "markov_ab",
+                "correlated_ab",
+            ):
+                return True
+
+            if "grid" in (
+                text(search, "spacing_treatment", "fixed"),
+                text(search, "lateral_treatment", "fixed"),
+            ):
+                return True
+
+        return False
+
+    @staticmethod
+    def topas_scan_points(ph: Phase):
+        """Grid points of a TOPAS phase set up for a grid search, else None."""
+        from pdf_fitting.project.topas_stacking import phase_topas_model
+        from .topas_page import scan_points, scan_settings
+
+        sec = (ph.sections or {}).get("topas_stacking") or {}
+        try:
+            model = phase_topas_model(ph)
+        except Exception:  # noqa: BLE001
+            return None
+        if model is None or not scan_settings(sec, model, ph.parameters)["enabled"]:
+            return None
+        return scan_points(sec, model, ph.parameters) or None
+
+    def _grid_phases(self):
+        out = []
+        for ds in self.project.datasets:
+            for ph in ds.active_phases():
+                if self.phase_uses_grid_search(ph):
+                    out.append((ds, ph))
+        return out
+
+    def _update_run_actions(self):
+        """Refine is replaced by "Refine grid search" for grid models."""
+        busy = self._thread is not None or getattr(self, "_external_stop", None) is not None
+        grid = self._grid_phases() if self.project is not None else []
+
+        self.act_grid.setEnabled(bool(grid) and not busy)
+
+        if grid:
+            names = ", ".join(f"{ds.name} › {ph.name}" for ds, ph in grid)
+            self.act_refine.setEnabled(False)
+            self.act_refine.setToolTip(
+                f"Disabled: {names} is set up for a grid search. Use \"Grid search\"."
+            )
+            self.act_grid.setText("Grid search" if len(grid) == 1 else f"Grid search ({len(grid)})")
+            self.act_grid.setToolTip(f"Refine every grid point of {names} and keep the best.")
+        else:
+            self.act_refine.setEnabled(not busy)
+            self.act_refine.setToolTip("Refine all flagged parameters (F6).")
+            self.act_grid.setText("Grid search")
+            self.act_grid.setToolTip(
+                "Disabled: no phase is set up for a grid search. Set one up on the phase's "
+                "Shape & stacking page (shape / stacking grid) or TOPAS stacking page (#list grid scan)."
+            )
+
+    def run_grid_search(self, ds: Optional[Dataset] = None, ph: Optional[Phase] = None):
+        """
+        Run the classic crystallite-shape / stacking grid search for one
+        phase, with live progress in this window: candidates done, best Rwp
+        (plotted every time it improves) and the best fit so far.
+        """
+        if self._thread is not None or getattr(self, "_external_stop", None) is not None:
+            return
+
+        if ds is None or ph is None:
+            grid = self._grid_phases()
+            if not grid:
+                QtWidgets.QMessageBox.information(
+                    self,
+                    "Grid search",
+                    "No active phase uses a grid-search model.",
+                )
+                return
+            if len(grid) > 1:
+                labels = [f"{d.name} › {p.name}" for d, p in grid]
+                choice, ok = QtWidgets.QInputDialog.getItem(
+                    self, "Grid search", "Phase to search:", labels, 0, False
+                )
+                if not ok:
+                    return
+                ds, ph = grid[labels.index(choice)]
+            else:
+                ds, ph = grid[0]
+
+        points = self.topas_scan_points(ph) if phase_model_kind(ph) == "topas" else None
+        if points is not None:
+            from pdf_fitting.project.topas_stacking import phase_topas_model
+            from .topas_page import scan_settings
+
+            sec = ph.sections.get("topas_stacking") or {}
+            refine = scan_settings(sec, phase_topas_model(ph), ph.parameters)["refine"]
+            grid_names = {n for pt in points for n in (pt.get("set") or {})}
+            others = [f for f, p, _d, _ph in self.project.iter_parameters()
+                      if p.refine and not (_ph is ph and f.split(".")[-1] in grid_names)]
+            if refine and not others:
+                QtWidgets.QMessageBox.warning(self, "Grid search", "No parameter (besides the grid ones) is flagged for refinement.")
+                return
+            if len(points) > 200 and QtWidgets.QMessageBox.question(
+                    self, "Grid search", f"{len(points)} grid points, each a full refinement. Start?") != QtWidgets.QMessageBox.Yes:
+                return
+            self.start_topas_scan(ph.id, points, refine=refine)
+            return
+
+        host = self.phase_host(ds, ph)
+        host.user_session = True  # applying a grid candidate updates the phase
+        host.grid_used = True     # show the CS grid tab in Results
+
+        # Best-fit curves during the search (classic option).
+        try:
+            host.win.chk_update_pdf.setChecked(True)
+        except Exception:  # noqa: BLE001
+            pass
+
+        try:
+            host.win.run_cs_grid_search()
+        except Exception as exc:  # noqa: BLE001
+            QtWidgets.QMessageBox.warning(self, "Grid search failed", str(exc))
+            return
+
+        worker = getattr(host.win, "_worker", None)
+        if worker is None or not worker.isRunning():
+            return
+
+        self._grid_state = {
+            "ds": ds,
+            "ph": ph,
+            "host": host,
+            "best": float("inf"),
+            "evaluations": 0,
+            "done": 0,
+            "total": 0,
+            "index": 0,
+            "best_index": None,
+            "g_exp": None,
+        }
+
+        self.history = []
+        self.progress_canvas.reset()
+        self.progress_canvas.set_datasets(self.project)
+        self.progress_canvas.lbl_info.setText(f"Grid search started: {ds.name} › {ph.name}…")
+        self._set_progress_marker(True, "…")
+        self.select_node("progress")
+        self._pop_out_fit_plots()
+
+        def request_stop():
+            try:
+                worker.request_stop()
+            except Exception:  # noqa: BLE001
+                pass
+
+        self.set_external_job(True, "Grid search…", stop=request_stop)
+        self._update_run_actions()
+
+        worker.progress.connect(self._on_grid_progress)
+        worker.failed.connect(self._on_grid_failed)
+        worker.finished.connect(self._on_grid_thread_finished)
+
+    def _on_grid_progress(self, payload: Dict[str, Any]):
+        state = getattr(self, "_grid_state", None)
+        if not state:
+            return
+
+        try:
+            state["total"] = int(payload.get("n_total", state["total"]) or state["total"])
+            state["index"] = int(payload.get("index", state["index"]) or 0)
+        except (TypeError, ValueError):
+            pass
+
+        inner = "nfev" in payload
+        rwp = float(payload.get("rwp", np.nan) if payload.get("rwp") is not None else np.nan)
+
+        if inner:
+            state["evaluations"] += 1
+        else:
+            state["done"] += 1
+
+        if payload.get("G_exp") is not None:
+            state["g_exp"] = payload.get("G_exp")
+
+        improved = rwp == rwp and rwp < state["best"] - 1.0e-9
+
+        if improved:
+            state["best"] = rwp
+            state["best_index"] = state["index"]
+            # One point per improvement: Rwp falling against evaluations.
+            self.progress_canvas.add(max(1, state["evaluations"]), rwp, {})
+            self.progress_canvas.redraw()
+
+            r = payload.get("r")
+            g_fit = payload.get("G_fit")
+            g_exp = payload.get("G_exp", state["g_exp"])
+            if r is not None and g_fit is not None and g_exp is not None:
+                ds_host = self._ds_hosts.get(state["ds"].id)
+                if ds_host is None:
+                    try:
+                        ds_host = self.dataset_host(state["ds"])
+                    except Exception:  # noqa: BLE001
+                        ds_host = None
+                for target in (ds_host, state["host"]):
+                    if target is None:
+                        continue
+                    try:
+                        target.update_live(
+                            np.asarray(r, dtype=float),
+                            np.asarray(g_exp, dtype=float),
+                            np.asarray(g_fit, dtype=float),
+                            f"{state['ds'].name} — grid search, best Rwp {rwp:.2f} % "
+                            f"(candidate {state['index'] + 1})",
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"[PROJECT] grid live plot failed: {exc}")
+
+        total = state["total"]
+        current = min(state["index"] + 1, total) if total else state["index"] + 1
+        best = state["best"]
+        best_text = f"{best:.2f} %" if np.isfinite(best) else "—"
+
+        self.chip_state.setText(
+            f"Grid search · candidate {current}/{total or '?'} · best Rwp {best_text}"
+        )
+        if np.isfinite(best):
+            self.chip_rwp.setText(f"Rwp {best:.2f} %")
+            self._set_progress_marker(True, f"{best:.2f} %")
+
+        best_candidate = (
+            f" (candidate {state['best_index'] + 1})" if state["best_index"] is not None else ""
+        )
+        self.progress_canvas.lbl_info.setText(
+            f"Grid search {state['ds'].name} › {state['ph'].name}: "
+            f"{state['done']} of {total or '?'} candidates finished · "
+            f"now refining candidate {current} · best Rwp {best_text}{best_candidate}"
+        )
+
+    def _on_grid_failed(self, text: str):
+        print(f"[PROJECT] grid search failed:\n{text}")
+
+    def _on_grid_thread_finished(self):
+        state = getattr(self, "_grid_state", None) or {}
+        self._grid_state = None
+        if state.get("host") is not None:
+            try:
+                self._store_cs_grid(state["ds"], state["ph"], state["host"])
+                QtCore.QTimer.singleShot(0, lambda d=state["ds"], p=state["ph"]: self.show_grid_results(d, p))
+            except Exception as exc:  # noqa: BLE001
+                print(f"[PROJECT] could not keep the grid results: {exc}")
+        self.set_external_job(False)
+        self._set_progress_marker(False, "")
+        best = state.get("best", float("nan"))
+        if best == best and np.isfinite(best):
+            self.progress_canvas.lbl_info.setText(
+                f"Grid search finished: {state.get('done', 0)} of "
+                f"{state.get('total', 0) or '?'} candidates · best Rwp {best:.2f} %"
+            )
+            self.statusBar().showMessage(f"Grid search finished · best Rwp {best:.2f} %", 15000)
+        self._update_run_actions()
 
     def _refresh_counts(self):
         """Update refined counts in place (cheap; keeps the tree as it is)."""
@@ -594,6 +1129,8 @@ class ProjectWindow(QtWidgets.QMainWindow):
             except KeyError:
                 n = 0
             item.setText(1, str(n) if n else "")
+        self._refresh_model_markers()
+        self._update_run_actions()
 
     def _tree_selection_changed(self, current, _previous):
         if current is not None:
@@ -962,9 +1499,208 @@ class ProjectWindow(QtWidgets.QMainWindow):
         self._start("calculate")
 
     def refine(self):
+        if not self._check_sequence_prms():
+            return
         self._start("refine")
 
-    def _start(self, mode: str, *, auto: bool = False):
+    def _check_sequence_prms(self) -> bool:
+        """
+        Stacking probabilities of a TOPAS phase pick the random sequences:
+        Rwp is a staircase in them and least squares cannot refine them.
+        Offer to fix them (and refine the rest) or to set up a grid search.
+        """
+        from pdf_fitting.project.topas_stacking import phase_topas_model
+
+        hits = []
+        for ds in self.project.datasets:
+            for ph in ds.active_phases():
+                if phase_model_kind(ph) != "topas":
+                    continue
+                try:
+                    seq = phase_topas_model(ph).sequence_prms()
+                except Exception:  # noqa: BLE001
+                    continue
+                for n in seq:
+                    p = ph.parameters.get(n)
+                    if p is not None and p.refine:
+                        hits.append((ds, ph, n, p))
+        if not hits:
+            return True
+        names = ", ".join(sorted({n for _d, _p, n, _q in hits}))
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Warning)
+        box.setWindowTitle("Stacking probabilities flagged")
+        box.setText(f"{names} set the stacking probabilities, which choose the random layer sequences.")
+        box.setInformativeText(
+            "Rwp changes in steps when they change, so least squares cannot refine them "
+            "(the value just stays near the start). Grid-search them instead "
+            "(TOPAS stacking page, Grid search).")
+        fix = box.addButton("Fix them and refine the rest", QtWidgets.QMessageBox.AcceptRole)
+        grid = box.addButton("Set up a grid search", QtWidgets.QMessageBox.ActionRole)
+        box.addButton(QtWidgets.QMessageBox.Cancel)
+        box.exec()
+        if box.clickedButton() is fix:
+            for _d, _p, _n, p in hits:
+                p.refine = False
+            self._on_edited()
+            self.show_node(self.current_node)
+            return True
+        if box.clickedButton() is grid:
+            ds, ph, _n, _p = hits[0]
+            sec = ph.sections.setdefault("topas_stacking", {})
+            scan = dict(sec.get("scan") or {})
+            scan.update(enabled=True, source="params")
+            sec["scan"] = scan
+            for _d, _p, _n, p in hits:
+                p.refine = False
+            self._on_edited()
+            self.select_node(f"ph:{ds.id}:{ph.id}:topas")
+        return False
+
+    def start_topas_scan(self, phase_id: str, points, refine: bool = True):
+        """TOPAS num_runs: refine (or calculate) every #list grid point of a TOPAS-stacking phase."""
+        self._scan_rows = []
+        panel = self.panels.get("topas")
+        if panel is not None and hasattr(panel, "begin_scan"):
+            from pdf_fitting.project.topas_stacking import phase_topas_model
+
+            names = []
+            for ds in self.project.datasets:
+                for ph in ds.phases:
+                    if ph.id == phase_id and not names:
+                        try:
+                            if any(not isinstance(p, dict) or p.get("run_number") is not None for p in points):
+                                names = list(phase_topas_model(ph).list_driven_prms())
+                        except Exception:  # noqa: BLE001
+                            pass
+            for pt in points:
+                for n in ((pt.get("set") or {}) if isinstance(pt, dict) else ()):
+                    if n not in names:
+                        names.append(n)
+            panel.begin_scan(names)
+        grids = self._scan_grids(phase_id, points)
+        self._scan_phase_id = phase_id
+        self._grid_curves[phase_id] = {}
+        self._start("topas_scan", scan={"phase": phase_id, "points": list(points), "refine": bool(refine)})
+        if self._worker is not None:
+            self.progress_canvas.start_grid(grids)
+
+    def _phase_by_id(self, phase_id: str):
+        for ds in self.project.datasets:
+            for ph in ds.phases:
+                if ph.id == phase_id:
+                    return ds, ph
+        return None, None
+
+    def _store_topas_grid(self, summary: Dict[str, Any]):
+        """Keep the grid rows in the phase (saved with the project) for the Results page."""
+        import datetime
+
+        ds, ph = self._phase_by_id(summary.get("scan_phase") or "")
+        if ph is None:
+            return
+        prefix = f"{ds.id}.{ph.id}."
+        rows = []
+        for r in summary.get("scan") or []:
+            params = {k[len(prefix):]: v for k, v in (r.get("params") or {}).items() if k.startswith(prefix)}
+            rows.append({"point": int(r.get("point", 0)), "run_number": r.get("list_run"),
+                         "grid": dict(r.get("grid") or {}), "rwp": float(r.get("rwp", float("nan"))),
+                         "stopped": bool(r.get("stopped")), "params": params,
+                         "fixed": [f.split(".")[-1] for f in r.get("fixed") or []]})
+        ph.sections["grid_results"] = {
+            "kind": "topas", "rows": rows, "refined": bool(summary.get("scan_refined", True)),
+            "date": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+        }
+        self.dirty = True
+        self._update_title()
+
+    def _store_cs_grid(self, ds, ph, host):
+        """Keep the classic crystallite / stacking grid rows (saved with the project)."""
+        import datetime
+        import json
+
+        rows = list(getattr(host.win, "_cs_results", []) or [])
+        if not rows:
+            return
+        clean = []
+        for r in rows:
+            try:
+                clean.append(json.loads(json.dumps(r, default=lambda o: o.tolist() if hasattr(o, "tolist") else str(o))))
+            except Exception:  # noqa: BLE001
+                continue
+        ph.sections["grid_results"] = {"kind": "cs", "rows": clean,
+                                       "date": datetime.datetime.now().strftime("%Y-%m-%d %H:%M")}
+        self.dirty = True
+        self._update_title()
+
+    def show_grid_results(self, ds, ph):
+        """Open the phase's Results page on its grid-search tab."""
+        self.select_node(f"ph:{ds.id}:{ph.id}:results")
+        panel = self.panels.get("results")
+        if panel is not None and hasattr(panel, "show_grid_tab"):
+            panel.show_grid_tab()
+
+    def apply_grid_point(self, ds, ph, row: Dict[str, Any]):
+        """Write one grid point (grid values + its refined parameters) into the phase and calculate."""
+        for name, value in (row.get("params") or {}).items():
+            p = ph.parameters.get(name)
+            if p is not None:
+                p.value = value
+        for name, value in (row.get("grid") or {}).items():
+            p = ph.parameters.get(name)
+            if p is not None:
+                p.value = float(value)
+                p.refine = False
+        if row.get("run_number") is not None:
+            ph.sections.setdefault("topas_stacking", {})["run_number"] = int(row["run_number"])
+        self._on_edited()
+        self.statusBar().showMessage(f"Grid point {int(row.get('point', 0)) + 1} applied; calculating…", 10000)
+        self.calculate()
+
+    def _scan_grids(self, phase_id: str, points) -> List[Dict[str, float]]:
+        """Parameter values of every grid point (for the Rwp map)."""
+        from pdf_fitting.project.topas_stacking import phase_topas_model
+
+        model = None
+        for ds in self.project.datasets:
+            for ph in ds.phases:
+                if ph.id == phase_id and model is None:
+                    try:
+                        model = phase_topas_model(ph)
+                    except Exception:  # noqa: BLE001
+                        model = None
+        out = []
+        for pt in points:
+            pt = pt if isinstance(pt, dict) else {"run_number": int(pt)}
+            g: Dict[str, float] = {}
+            if pt.get("run_number") is not None and model is not None:
+                try:
+                    vals = model.values(run_number=int(pt["run_number"]))
+                    g.update({n: float(vals[n]) for n in model.list_driven_prms() if n in vals})
+                except Exception:  # noqa: BLE001
+                    pass
+            g.update({n: float(v) for n, v in (pt.get("set") or {}).items()})
+            out.append(g)
+        return out
+
+    def _on_scan_started(self, info: Dict[str, Any]):
+        self.progress_canvas.grid_started(int(info.get("point", 0)), info.get("grid"))
+        total = int(info.get("total", 0) or 0)
+        self.chip_state.setText(f"Grid point {int(info.get('point', 0)) + 1} of {total}")
+
+    def _on_scan_point(self, row: Dict[str, Any]):
+        self.progress_canvas.grid_done(int(row.get("point", 0)), row.get("rwp", float("nan")), row.get("grid"))
+        if self._scan_phase_id:
+            self._grid_curves.setdefault(self._scan_phase_id, {})[int(row.get("point", 0))] = row.get("curves") or {}
+        self._scan_rows = getattr(self, "_scan_rows", [])
+        self._scan_rows.append(row)
+        grid = ", ".join(f"{k} = {v:g}" for k, v in (row.get("grid") or {}).items())
+        self.statusBar().showMessage(f"Grid point {row['run_number']} ({grid}): Rwp {row['rwp']:.2f} %", 15000)
+        panel = self.panels.get("topas")
+        if panel is not None and hasattr(panel, "add_scan_row"):
+            panel.add_scan_row(row)
+
+    def _start(self, mode: str, *, auto: bool = False, scan: Optional[Dict[str, Any]] = None):
         if self._thread is not None or getattr(self, "_external_stop", None) is not None or not self._validate_for_run(quiet=auto):
             return
         from .worker import ProjectWorker
@@ -973,7 +1709,7 @@ class ProjectWindow(QtWidgets.QMainWindow):
         prev = [d.get("rwp") for d in self.results.values() if d.get("rwp") is not None]
         if prev and len(prev) == len(self.project.datasets):
             self._rwp_before_run = float(np.sqrt(np.mean(np.square(prev)))) if len(prev) > 1 else float(prev[0])
-        if mode == "refine":
+        if mode in ("refine", "topas_scan"):
             self.history = []
             self.progress_canvas.reset()
             self.progress_canvas.set_datasets(self.project)
@@ -982,8 +1718,10 @@ class ProjectWindow(QtWidgets.QMainWindow):
             if not auto:
                 self.select_node("progress")
         self._thread = QtCore.QThread(self)
-        self._worker = ProjectWorker(self.project, mode)
+        self._worker = ProjectWorker(self.project, mode, scan=scan)
         self._worker.moveToThread(self._thread)
+        self._worker.scan_point.connect(self._on_scan_point)
+        self._worker.scan_started.connect(self._on_scan_started)
         self._thread.started.connect(self._worker.run)
         self._worker.status.connect(self._on_status)
         self._worker.progress.connect(self._on_progress)
@@ -992,7 +1730,8 @@ class ProjectWindow(QtWidgets.QMainWindow):
         self._worker.finished.connect(self._thread.quit)
         self._worker.failed.connect(self._thread.quit)
         self._thread.finished.connect(self._thread_done)
-        self._set_running(True, {"calculate": "Calculating…", "esd": "Computing esds…"}.get(mode, "Refining…"))
+        self._set_running(True, {"calculate": "Calculating…", "esd": "Computing esds…",
+                                  "topas_scan": "Scanning the #list grid…"}.get(mode, "Refining…"))
         if not auto:
             self._pop_out_fit_plots()
         self._thread.start()
@@ -1034,6 +1773,11 @@ class ProjectWindow(QtWidgets.QMainWindow):
         for a in (self.act_calc, self.act_refine, self.act_open, self.act_add_ds, self.act_add_ph, self.act_import_ph):
             a.setEnabled(not running)
         self.act_stop.setEnabled(running)
+        if not running:
+            # Refine stays disabled while a grid-search model is selected.
+            QtCore.QTimer.singleShot(0, self._update_run_actions)
+        else:
+            self.act_grid.setEnabled(False)
         self.chip_state.setObjectName("chipOk" if running else "chip")
         self.chip_state.setText(text)
         self.chip_state.style().unpolish(self.chip_state)
@@ -1044,8 +1788,9 @@ class ProjectWindow(QtWidgets.QMainWindow):
 
     def _on_progress(self, payload: Dict[str, Any]):
         nfev = payload.get("nfev", 0)
-        self.history.append((nfev, payload.get("params", {})))
         self.progress_canvas.add(nfev, payload.get("best_rwp", payload.get("rwp", np.nan)), payload.get("fractions", {}))
+        # Same continuous evaluation axis as the Rwp plot (stages restart nfev).
+        self.history.append((self.progress_canvas._evaluations, payload.get("params", {})))
         # Redraw at most every 0.3 s.
         if not getattr(self, "_redraw_pending", False):
             self._redraw_pending = True
@@ -1055,7 +1800,11 @@ class ProjectWindow(QtWidgets.QMainWindow):
                 self.progress_canvas.redraw()
 
             QtCore.QTimer.singleShot(300, _redraw)
-        self.chip_state.setText(f"Refining · stage “{payload.get('stage', '')}” · evaluation {nfev}")
+        grid = self.progress_canvas.grid
+        if grid and grid.get("current") is not None:
+            self.chip_state.setText(f"Grid point {grid['current'] + 1} of {len(grid['rwp'])} · evaluation {nfev}")
+        else:
+            self.chip_state.setText(f"Refining · stage “{payload.get('stage', '')}” · evaluation {nfev}")
         for ds_id, (r, g_exp, g_fit) in (payload.get("curves") or {}).items():
             host = self._ds_hosts.get(ds_id)
             if host is not None:
@@ -1064,8 +1813,9 @@ class ProjectWindow(QtWidgets.QMainWindow):
                 except KeyError:
                     name = ds_id
                 host.update_live(r, g_exp, g_fit, f"{name} — refining, evaluation {nfev}")
-        rwp = payload.get("best_rwp", np.nan)
-        if rwp == rwp:
+        # Best of the whole run (a new stage restarts its own best).
+        rwp = self.progress_canvas._best
+        if math.isfinite(rwp):
             self.chip_rwp.setText(f"Rwp {rwp:.2f} %")
             self._set_progress_marker(True, f"{rwp:.2f} %")
 
@@ -1085,12 +1835,16 @@ class ProjectWindow(QtWidgets.QMainWindow):
             self._progress_item = None
 
     def _on_finished(self, summary: Dict[str, Any]):
+        if summary.get("mode") == "topas_scan":
+            if not self._finish_topas_scan(summary):
+                return
+            summary = dict(summary, mode="refine")
         rwp = summary.get("rwp", np.nan)
         if summary.get("mode") == "refine":
             self._set_progress_marker(False, f"{rwp:.2f} %" if rwp == rwp else "")
             self.progress_canvas.redraw()
         self.chip_rwp.setText(f"Rwp {rwp:.2f} %" if rwp == rwp else "Rwp —")
-        if summary.get("mode") == "refine":
+        if summary.get("mode") == "refine" and not summary.get("scan"):
             # Show the final fit first, so the user can judge it.
             self._show_final_fit(summary)
             stopped = bool(summary.get("stopped"))
@@ -1133,6 +1887,8 @@ class ProjectWindow(QtWidgets.QMainWindow):
             self.dirty = True
             self._update_title()
             msg = "Refinement stopped; best parameters kept." if summary.get("stopped") else "Refinement finished; parameters kept."
+            if summary.get("scan"):
+                msg = f"Grid scan: grid point {summary.get('best_run_number')} and its parameters kept."
         elif summary.get("mode") == "esd":
             msg = "esds computed." if esd else ("esd calculation: " + str((unc or {}).get("message", "no result")))
         else:
@@ -1145,6 +1901,85 @@ class ProjectWindow(QtWidgets.QMainWindow):
         self._push_all_results()
         self.show_node(self.current_node)
         self._apply_pending_marks()
+        if summary.get("scan"):
+            ds, ph = self._phase_by_id(summary.get("scan_phase") or "")
+            if ph is not None:
+                self.show_grid_results(ds, ph)
+
+    def _finish_topas_scan(self, summary: Dict[str, Any]) -> bool:
+        """Show the grid table; True when the best point is applied."""
+        self._set_progress_marker(False)
+        self.progress_canvas.grid_finished()
+        self._store_topas_grid(summary)
+        self.select_node("progress")
+        rows = summary.get("scan") or []
+        if not rows:
+            QtWidgets.QMessageBox.information(self, "#list grid scan", "No grid point was finished.")
+            return False
+        self._show_final_fit(summary)
+        best = summary.get("best_run_number")
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("Grid search" + (" (stopped)" if summary.get("stopped") else ""))
+        lay = QtWidgets.QVBoxLayout(dlg)
+        what = "refined from the same starting values" if summary.get("scan_refined") else "calculated (no refinement)"
+        lay.addWidget(QtWidgets.QLabel(
+            f"{len(rows)} grid point(s), each {what}. Best: grid point {best}, "
+            f"Rwp {summary.get('rwp', float('nan')):.2f} % ({summary.get('elapsed_s', 0):.0f} s)."))
+        names = []
+        for r in rows:
+            for n in r.get("grid") or {}:
+                if n not in names:
+                    names.append(n)
+        table = QtWidgets.QTableWidget(len(rows), 2 + len(names))
+        table.setHorizontalHeaderLabels(["Point", *names, "Rwp (%)"])
+        table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        table.setSortingEnabled(False)
+        for i, r in enumerate(rows):
+            cells = [str(r["run_number"]), *[f"{(r.get('grid') or {}).get(n, float('nan')):g}" for n in names],
+                     f"{r['rwp']:.3f}" + (" (stopped)" if r.get("stopped") else "")]
+            for j, text in enumerate(cells):
+                it = QtWidgets.QTableWidgetItem(text)
+                if r["run_number"] == best:
+                    f = it.font()
+                    f.setBold(True)
+                    it.setFont(f)
+                table.setItem(i, j, it)
+        table.resizeColumnsToContents()
+        table.setSortingEnabled(True)
+        table.setMinimumSize(420, 300)
+        lay.addWidget(table)
+        buttons = QtWidgets.QDialogButtonBox()
+        apply_btn = buttons.addButton("Use the best grid point", QtWidgets.QDialogButtonBox.AcceptRole)
+        buttons.addButton("Discard", QtWidgets.QDialogButtonBox.RejectRole)
+        copy_btn = buttons.addButton("Copy table", QtWidgets.QDialogButtonBox.ActionRole)
+        tsv = "\n".join(
+            ["\t".join(["Point", *names, "Rwp"])]
+            + ["\t".join([str(r["run_number"]), *[f"{(r.get('grid') or {}).get(n, float('nan')):g}" for n in names],
+                          f"{r['rwp']:.4f}"]) for r in rows])
+        copy_btn.clicked.connect(lambda: QtWidgets.QApplication.clipboard().setText(tsv))
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        lay.addWidget(buttons)
+        _ = apply_btn
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            self.statusBar().showMessage("Grid scan discarded; parameters unchanged (results kept on the Results page).", 10000)
+            self._result_version += 1
+            self._push_all_results()
+            ds, ph = self._phase_by_id(summary.get("scan_phase") or "")
+            if ph is not None:
+                self.show_grid_results(ds, ph)
+            else:
+                self.show_node(self.current_node)
+            return False
+        if summary.get("best_list_run") is not None:
+            for ds in self.project.datasets:
+                for ph in ds.phases:
+                    if ph.id == summary.get("scan_phase"):
+                        ph.sections.setdefault("topas_stacking", {})["run_number"] = int(summary["best_list_run"])
+        if not summary.get("scan_refined"):
+            # only the grid prms change (and stay unflagged)
+            summary["refinable"] = {k: v for k, v in (summary.get("refinable") or {}).items() if v is False}
+        return True
 
     def compute_esds(self):
         """esds and correlations at the current parameter values (no refinement)."""
@@ -1210,6 +2045,21 @@ class ProjectWindow(QtWidgets.QMainWindow):
     def _phase_local_values(self, ds: Dataset, ph: Phase) -> Dict[str, Any]:
         out = {k: p.value for k, p in ds.parameters.items()}
         out.update({k: p.value for k, p in ph.parameters.items()})
+        if self.project.constraints:
+            # Tied / named / "= expression" cells take their derived values.
+            try:
+                from pdf_fitting.fit_engine import apply_constraints
+
+                initial, _, _ = self.project.flat_tables()
+                values = apply_constraints(dict(initial), self.project.constraints)
+                pre_ds, pre_ph = f"{ds.id}.", f"{ds.id}.{ph.id}."
+                for key, value in values.items():
+                    if key.startswith(pre_ph):
+                        out[key[len(pre_ph):]] = value
+                    elif key.startswith(pre_ds) and key.count(".") == 1:
+                        out[key[len(pre_ds):]] = value
+            except Exception as exc:  # noqa: BLE001
+                print(f"[PROJECT] constrained values for {ph.name}: {exc}")
         return out
 
     def _make_host(self, factory):

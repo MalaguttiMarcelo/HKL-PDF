@@ -446,6 +446,7 @@ class CSGridSearchWorker(QtCore.QThread):
                     "markov_states",
                     "markov_transition_matrix",
                     "markov_probability_controls",
+                    "layer_types",
                 }
                 and isinstance(
                     value,
@@ -877,7 +878,32 @@ class CSGridSearchWorker(QtCore.QThread):
             # -----------------------------------------------------
             # Generic Markov transition-matrix candidates
             # -----------------------------------------------------
-            if (
+            diffax_candidate_values = None
+            diffax_model = None
+            if stack_specification.enabled and stack_specification.diffax:
+                from pdf_fitting.models.diffax_stacking import DiffaxModel
+
+                diffax_model = DiffaxModel.from_any(stack_specification.diffax)
+
+            if diffax_model is not None and any(v.scan for v in diffax_model.variables):
+                # TOPAS-style grid: every point of the scanned variables
+                # gives the full transition matrix.
+                diffax_candidates = diffax_model.grid_candidates(
+                    maximum=int(
+                        (base_config.get("refinement", {}) or {}).get(
+                            "maximum_markov_grid_candidates", 100000
+                        )
+                    )
+                )
+                if not diffax_candidates:
+                    raise RuntimeError(
+                        "No grid point of the DIFFaX variables gives valid "
+                        "probabilities (each layer's outgoing probabilities must add up to 1)."
+                    )
+                diffax_candidate_values = [values for values, _ in diffax_candidates]
+                markov_matrix_candidates = [matrix for _, matrix in diffax_candidates]
+
+            elif (
                 stack_specification.enabled
                 and stack_specification.model
                 == "generic_markov"
@@ -964,6 +990,11 @@ class CSGridSearchWorker(QtCore.QThread):
                         ] = int(
                             markov_matrix_index
                         )
+
+                        if diffax_candidate_values is not None:
+                            expanded_candidate["diffax_values"] = dict(
+                                diffax_candidate_values[markov_matrix_index]
+                            )
 
                         if markov_matrix is None:
                             expanded_candidate[
@@ -1190,6 +1221,18 @@ class CSGridSearchWorker(QtCore.QThread):
                                 ]
                                 for row in selected_markov_matrix
                             ]
+
+                            # Keep the DIFFaX variables in step with the matrix.
+                            candidate_values = lateral_candidate.get("diffax_values")
+                            if candidate_values and candidate_stack_spec.diffax:
+                                from pdf_fitting.models.diffax_stacking import DiffaxModel
+
+                                candidate_diffax = DiffaxModel.from_any(candidate_stack_spec.diffax)
+                                if candidate_diffax is not None:
+                                    for variable in candidate_diffax.variables:
+                                        if variable.name in candidate_values:
+                                            variable.value = float(candidate_values[variable.name])
+                                    candidate_stack_spec.diffax = candidate_diffax.to_dict()
 
                         candidate_stack_spec = (
                             candidate_stack_spec.normalized()
@@ -1621,6 +1664,8 @@ class CSGridSearchWorker(QtCore.QThread):
                                 )
                             )
 
+                            output["diffax_values"] = dict(lateral_candidate.get("diffax_values") or {})
+
                             output["markov_state_labels"] = [
                                 str(
                                     state.label
@@ -1871,6 +1916,7 @@ class CSGridSearchWorker(QtCore.QThread):
                                     ]
                                 ]
                             ),
+                            "diffax_values": dict(lateral_candidate.get("diffax_values") or {}),
                             "markov_state_labels": [
                                 str(
                                     state.label
@@ -2134,6 +2180,7 @@ class CSGridSearchWorker(QtCore.QThread):
                                         ]
                                     ]
                                 ),
+                                "diffax_values": dict(lateral_candidate.get("diffax_values") or {}),
                                 "markov_state_labels": [
                                     str(
                                         state.label

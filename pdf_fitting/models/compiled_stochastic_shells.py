@@ -164,6 +164,20 @@ def _packed_view(
     )
 
 
+def _descriptor_columns(rows: StochasticPairRows):
+    """Columns of _descriptor_matrix(), one at a time."""
+    coefficients = np.asarray(rows.transition_coefficients, dtype=np.int64)
+    delta_fractional = np.asarray(rows.delta_fractional, dtype=np.float64)
+    yield np.asarray(rows.source_alpha, dtype=np.int64)
+    yield np.asarray(rows.source_beta, dtype=np.int64)
+    for axis in range(3):
+        yield np.rint(delta_fractional[:, axis] * _DESCRIPTOR_SCALE).astype(np.int64)
+    yield np.rint(np.asarray(rows.delta_a, dtype=np.float64) * _DESCRIPTOR_SCALE).astype(np.int64)
+    yield np.rint(np.asarray(rows.delta_b, dtype=np.float64) * _DESCRIPTOR_SCALE).astype(np.int64)
+    for state in range(coefficients.shape[1] if coefficients.ndim == 2 else 0):
+        yield coefficients[:, state]
+
+
 def _descriptor_matrix(
     rows: StochasticPairRows,
 ) -> np.ndarray:
@@ -1012,33 +1026,26 @@ def compile_stochastic_shell_topology(
     finite_rows = pair_topology.finite_rows
     bulk_rows = pair_topology.bulk_rows
 
-    finite_matrix = _descriptor_matrix(
-        finite_rows
+    # Rows are grouped by a 128-bit hash of their descriptor, built column
+    # by column; the explicit descriptor (8 bytes x (7 + states) per row) is
+    # never stored, which matters for many-state (DIFFaX) models.
+    from pdf_fitting.models.compiled_stochastic_pairs import (
+        _group_rows_by_hash,
+        _row_hash128,
     )
 
-    bulk_matrix = _descriptor_matrix(
-        bulk_rows
-    )
-
-    finite_packed = _packed_view(
-        finite_matrix
-    )
-
-    bulk_packed = _packed_view(
-        bulk_matrix
-    )
+    def _hashes(rows):
+        return _row_hash128(_descriptor_columns(rows), int(rows.number_of_rows))
 
     finite_unique_start = time.perf_counter()
 
-    (
-        unique_finite,
-        finite_first,
-        finite_inverse,
-    ) = _fast_unique_rows(
-        finite_matrix,
-        return_index=True,
-        return_inverse=True,
+    finite_h1, finite_h2 = _hashes(finite_rows)
+    finite_first, _finite_counts, finite_inverse = _group_rows_by_hash(
+        finite_h1, finite_h2, want_inverse=True
     )
+    finite_key1 = finite_h1[finite_first]
+    finite_key2 = finite_h2[finite_first]
+    del finite_h1, finite_h2
 
     finite_unique_seconds = (
         time.perf_counter()
@@ -1048,37 +1055,32 @@ def compile_stochastic_shell_topology(
     print(
         "[STOCHASTIC COMPILED SHELLS] Finite grouping: "
         f"input_rows={finite_rows.number_of_rows:,}, "
-        f"unique_rows={unique_finite.size:,}, "
-        f"descriptor_size="
-        f"{finite_matrix.nbytes / (1024.0 ** 3):.3f} GiB, "
+        f"unique_rows={finite_first.size:,}, "
         f"time={finite_unique_seconds:.3f} s",
         flush=True,
     )
 
     finite_weight = np.bincount(
-        finite_inverse.astype(
-            np.int64
-        ),
+        finite_inverse,
         weights=np.asarray(
             finite_rows.row_weight,
             dtype=np.float64,
         ),
-        minlength=unique_finite.size,
+        minlength=finite_first.size,
     ).astype(
         np.float64
     )
+    del finite_inverse
 
     bulk_unique_start = time.perf_counter()
 
-    (
-        unique_bulk,
-        bulk_first,
-        bulk_inverse,
-    ) = _fast_unique_rows(
-        bulk_matrix,
-        return_index=True,
-        return_inverse=True,
+    bulk_h1, bulk_h2 = _hashes(bulk_rows)
+    bulk_first, _bulk_counts, bulk_inverse = _group_rows_by_hash(
+        bulk_h1, bulk_h2, want_inverse=True
     )
+    bulk_key1 = bulk_h1[bulk_first]
+    bulk_key2 = bulk_h2[bulk_first]
+    del bulk_h1, bulk_h2
 
     bulk_unique_seconds = (
         time.perf_counter()
@@ -1088,66 +1090,43 @@ def compile_stochastic_shell_topology(
     print(
         "[STOCHASTIC COMPILED SHELLS] Bulk grouping: "
         f"input_rows={bulk_rows.number_of_rows:,}, "
-        f"unique_rows={unique_bulk.size:,}, "
-        f"descriptor_size="
-        f"{bulk_matrix.nbytes / (1024.0 ** 3):.3f} GiB, "
+        f"unique_rows={bulk_first.size:,}, "
         f"time={bulk_unique_seconds:.3f} s",
         flush=True,
     )
 
     bulk_weight = np.bincount(
-        bulk_inverse.astype(
-            np.int64
-        ),
+        bulk_inverse,
         weights=np.asarray(
             bulk_rows.row_weight,
             dtype=np.float64,
         ),
-        minlength=unique_bulk.size,
+        minlength=bulk_first.size,
     ).astype(
         np.float64
     )
+    del bulk_inverse
 
-    bulk_order = np.argsort(
-        unique_bulk,
-        kind="mergesort",
-    )
-
-    sorted_bulk = unique_bulk[
-        bulk_order
-    ]
-
-    sorted_bulk_weight = bulk_weight[
-        bulk_order
-    ]
+    # Match every finite descriptor to its bulk descriptor (same hash).
+    bulk_order = np.lexsort((bulk_key2, bulk_key1))
+    sorted_key1 = bulk_key1[bulk_order]
+    sorted_key2 = bulk_key2[bulk_order]
+    sorted_bulk_weight = bulk_weight[bulk_order]
 
     bulk_positions = np.searchsorted(
-        sorted_bulk,
-        unique_finite,
+        sorted_key1,
+        finite_key1,
         side="left",
     )
 
-    matched = (
-        bulk_positions
-        < sorted_bulk.size
-    )
-
-    matched_indices = np.flatnonzero(
-        matched
-    )
+    matched = bulk_positions < sorted_key1.size
+    matched_indices = np.flatnonzero(matched)
 
     if matched_indices.size:
-        matched[
-            matched_indices
-        ] &= (
-            sorted_bulk[
-                bulk_positions[
-                    matched_indices
-                ]
-            ]
-            == unique_finite[
-                matched_indices
-            ]
+        p = bulk_positions[matched_indices]
+        matched[matched_indices] &= (
+            (sorted_key1[p] == finite_key1[matched_indices])
+            & (sorted_key2[p] == finite_key2[matched_indices])
         )
 
     retained = np.flatnonzero(
@@ -1158,6 +1137,23 @@ def compile_stochastic_shell_topology(
         raise RuntimeError(
             "No finite stochastic descriptors match the stochastic bulk descriptors."
         )
+
+    _total_finite_weight = float(np.sum(finite_weight))
+    if _total_finite_weight > 0.0:
+        _kept = float(np.sum(finite_weight[retained])) / _total_finite_weight
+        print(
+            "[STOCHASTIC COMPILED SHELLS] Finite descriptors with a bulk match: "
+            f"{retained.size:,}/{finite_key1.size:,} unique, "
+            f"{100.0 * _kept:.1f} % of the pair weight",
+            flush=True,
+        )
+        if _kept < 0.9:
+            print(
+                "[STOCHASTIC COMPILED SHELLS] WARNING: "
+                f"{100.0 * (1.0 - _kept):.1f} % of the finite pair weight has no bulk "
+                "match and is dropped; increase the ensemble samples / bulk layers.",
+                flush=True,
+            )
 
     finite_rep = finite_first[
         retained
@@ -1759,10 +1755,10 @@ def evaluate_stochastic_shell_geometry(
         np.float32
     )
 
-    source_atom_count = int(
-        len(
-            pair_topology.geometry.source_structure.sites
-        )
+    # Mean atoms per layer: the layer type of every state weighted by its
+    # probability (all source sites without layer types).
+    source_atom_count = pair_topology.geometry.expected_atoms_per_layer(
+        state_probability
     )
 
     number_density = (

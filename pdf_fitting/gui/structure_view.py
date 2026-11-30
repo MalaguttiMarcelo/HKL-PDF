@@ -9,6 +9,11 @@ from PySide6 import QtWidgets
 
 from pymatgen.core.structure import Structure
 
+# CIFs that name a space group but list no symmetry operators.
+from pdf_fitting.cif_symmetry import install as _install_cif_symmetry
+
+_install_cif_symmetry()
+
 from .fast_shape_viewer import FastShapeViewer
 from .cif_utils import read_cif_asu_sites, clean_el_symbol
 

@@ -1596,6 +1596,18 @@ class CSResultsExplorer(
             self.probability_page,
             "Probability scan",
         )
+
+        # DIFFaX / TOPAS grid (e.g. P_alt x f_slip) as a heat map.
+        from .probability_heatmap import ProbabilityHeatmap
+
+        self.probability_heatmap = ProbabilityHeatmap()
+        self.probability_heatmap.candidateSelected.connect(
+            self.select_candidate
+        )
+        self.tabs.addTab(
+            self.probability_heatmap,
+            "P grid map",
+        )
         self.tabs.addTab(
             self.candidate_fit,
             "Candidate fit",
@@ -1780,6 +1792,11 @@ class CSResultsExplorer(
         self._refresh_results_table()
         self.refresh_selected_cs()
 
+        try:
+            self.probability_heatmap.set_rows(self.results)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[CS RESULTS] probability map failed: {exc}")
+
         if (
             self.selected_candidate is None
             and self.results
@@ -1955,6 +1972,15 @@ class CSResultsExplorer(
         ):
             p_text = (
                 f"P_alt={p_alternate:.7g} | "
+            )
+
+        if row.get("diffax_values"):
+            p_text = (
+                ", ".join(
+                    f"{k}={float(v):.4g}"
+                    for k, v in row["diffax_values"].items()
+                )
+                + " | "
             )
 
         return (
@@ -2345,6 +2371,28 @@ class CSResultsExplorer(
                 )
             )
 
+        # DIFFaX / TOPAS grid variables (P_alt, f_slip, ...).
+        diffax_names = []
+        for row in rows:
+            for name in (row.get("diffax_values") or {}):
+                if name not in diffax_names:
+                    diffax_names.append(name)
+        for name in diffax_names:
+            values = {
+                round(float((row.get("diffax_values") or {}).get(name, np.nan)), 10)
+                for row in rows
+            }
+            if len(values) > 1:
+                probability_options.append(
+                    (
+                        name,
+                        {
+                            "kind": "diffax",
+                            "name": name,
+                        },
+                    )
+                )
+
         # Generic Markov transition probabilities.
         state_count = 0
         state_labels = []
@@ -2583,7 +2631,15 @@ class CSResultsExplorer(
         ] = {}
 
         for row in rows:
-            if option_kind == "p_alternate":
+            if option_kind == "diffax":
+                probability = _float_value(
+                    (row.get("diffax_values") or {}).get(
+                        option.get("name", ""),
+                        np.nan,
+                    )
+                )
+
+            elif option_kind == "p_alternate":
                 probability = _float_value(
                     row.get(
                         "p_alternate",
@@ -3178,9 +3234,15 @@ class CSResultsExplorer(
                         "",
                     ),
                 ),
-                row.get(
-                    "p_alternate",
-                    "",
+                (
+                    ", ".join(
+                        f"{k}={float(v):.4g}"
+                        for k, v in (row.get("diffax_values") or {}).items()
+                    )
+                    or row.get(
+                        "p_alternate",
+                        "",
+                    )
                 ),
                 row.get(
                     "stacking_distance_grid",

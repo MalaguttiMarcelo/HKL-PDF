@@ -679,7 +679,55 @@ def build_stacking_supercell(
         }
     )
 
+    # Layer types: each row holds only the sites of its type, shifted onto
+    # the mid-plane of that type.
+    from pdf_fitting.models.layer_stacking import (
+        build_layer_type_table,
+        sequence_row_type_indices,
+    )
+
+    type_table = build_layer_type_table(
+        spec,
+        structure.frac_coords,
+    )
+
+    row_types = sequence_row_type_indices(
+        spec,
+        type_table,
+    )
+
+    source_site_list = list(
+        structure.sites
+    )
+
     for sequence_index, sequence_layer in enabled_rows:
+        row_type = int(
+            row_types[
+                sequence_index
+            ]
+        )
+
+        row_sites = type_table.sites(
+            row_type
+        )
+
+        # Per-site shift (n_sites, 3); zero rows outside the type.
+        row_z_shift = (
+            type_table.site_offsets[
+                row_type
+            ][
+                :,
+                None
+            ]
+            * np.asarray(
+                parent_matrix[2],
+                dtype=float,
+            )[
+                None,
+                :
+            ]
+        )
+
         layer_translation = (
             float(
                 sequence_layer.shift_u
@@ -704,15 +752,22 @@ def build_stacking_supercell(
 
         layer_atoms = (
             base_atom_cart
+            - row_z_shift
             + layer_translation[
                 None,
                 :
             ]
         )
 
-        for source_site_index, site in enumerate(
-            structure.sites
-        ):
+        for source_site_index in row_sites:
+            source_site_index = int(
+                source_site_index
+            )
+
+            site = source_site_list[
+                source_site_index
+            ]
+
             species.append(
                 site.species
             )

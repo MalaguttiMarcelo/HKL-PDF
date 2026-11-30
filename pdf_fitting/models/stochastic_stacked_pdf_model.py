@@ -204,6 +204,25 @@ class StochasticStackedPdfModel:
         bulk_layers: Optional[int] = None,
         bulk_max_center_layers: Optional[int] = None,
     ):
+        from pdf_fitting.models.layer_cell import (
+            install_parameter_mapping,
+            prepare_stacking_source,
+        )
+
+        (
+            source_structure,
+            reference_parameters,
+            self.layer_cell_info,
+        ) = prepare_stacking_source(
+            source_structure,
+            stack_spec.normalized(),
+            reference_parameters,
+        )
+        install_parameter_mapping(
+            self,
+            self.layer_cell_info,
+        )
+
         self.pdf_calculator = pdf_calculator
         self.source_structure = source_structure
 
@@ -242,9 +261,11 @@ class StochasticStackedPdfModel:
             0.0,
         )
 
-        self.reference_parameters = dict(
-            reference_parameters
-            or {}
+        self.reference_parameters = self._diffax_parameters(
+            dict(
+                reference_parameters
+                or {}
+            )
         )
 
         refinement_config = dict(
@@ -319,6 +340,8 @@ class StochasticStackedPdfModel:
         self._geometry_update_count = 0
 
         self._build_frozen_topology()
+
+        self._apply_layer_type_composition()
 
         self._last_geometry = None
         self._last_parameters = dict(
@@ -424,7 +447,8 @@ class StochasticStackedPdfModel:
         parent_lattice, _stack_lat, _stack_inv, stacking_volume, _h, _prob = _effective_stacking_lattice(pair_topology, parameters)
         state_du, state_dv, state_h = _state_vectors(pair_topology, parameters)
         vector_a, vector_b, stack_normal = layer_basis(np.asarray(parent_lattice, dtype=float))
-        n_source = int(len(pair_topology.geometry.source_structure.sites))
+        # Mean atoms per layer (all source sites without layer types).
+        n_source = pair_topology.geometry.expected_atoms_per_layer(_prob)
         calc._stacking_volume = float(stacking_volume)
         calc._stacking_bulk_number_density = float(n_source) / max(float(stacking_volume), 1e-30)
         rho0, density_by_species = calc._current_number_density_and_species_densities(float(stacking_volume))
@@ -531,8 +555,42 @@ class StochasticStackedPdfModel:
             "collapse": bool(self.stochastic_collapse_realizations),
             "dedupe": bool(self.stochastic_deduplicate_paths),
             "params": _freeze(geom_params),
+            "coefficient_fold": 1,
         }
         return hashlib.sha256(json.dumps(payload, sort_keys=True, default=repr).encode("utf-8")).hexdigest()
+
+    def _apply_layer_type_composition(
+        self,
+    ) -> None:
+        """
+        With layer types, the composition is the state-probability-weighted
+        mix of the layer types, not the whole source cell.
+        """
+        geometry = self.compiled_shells.pair_topology.geometry
+
+        table, _state_types = geometry.layer_types()
+
+        calculator = self.pdf_calculator
+
+        if table.number_of_types <= 1:
+            if getattr(calculator, "_stacked_site_weights", None) is not None:
+                calculator.set_stacked_site_weights(None)
+            return
+
+        from pdf_fitting.models.compiled_stochastic_shells import (
+            _effective_stacking_lattice,
+        )
+
+        state_probability = _effective_stacking_lattice(
+            self.compiled_shells.pair_topology,
+            self.reference_parameters,
+        )[-1]
+
+        calculator.set_stacked_site_weights(
+            geometry.expected_site_weights(
+                state_probability
+            )
+        )
 
     def _build_frozen_topology(
         self,
@@ -795,6 +853,37 @@ class StochasticStackedPdfModel:
         return output
 
     
+    def _diffax_parameters(self, parameters: dict) -> dict:
+        """
+        DIFFaX / TOPAS definitions: state vectors (stack_state_<edge>_du/dv/h)
+        from the transition expressions and the current phase parameters.
+        """
+        spec = getattr(self, "stack_spec", None)
+        definition = getattr(spec, "diffax", None) if spec is not None else None
+        if not definition:
+            return parameters
+        model = getattr(self, "_diffax_model", None)
+        if model is None:
+            from pdf_fitting.models.diffax_stacking import DiffaxModel
+
+            model = self._diffax_model = DiffaxModel.from_any(definition)
+        if model is None:
+            return parameters
+        from pdf_fitting.models.diffax_stacking import lattice_from
+
+        try:
+            lattice = lattice_from(parameters, self.source_structure.lattice.parameters)
+        except Exception:  # noqa: BLE001 - before the structure is set
+            lattice = None
+        out = dict(parameters)
+        try:
+            out.update(model.state_parameters(parameters, lattice))
+        except Exception as exc:  # noqa: BLE001
+            if not getattr(self, "_diffax_warned", False):
+                self._diffax_warned = True
+                print(f"[DIFFAX] transition vectors could not be evaluated: {exc}")
+        return out
+
     def _geometry_key(
         self,
         parameters: Mapping[
@@ -1184,6 +1273,7 @@ class StochasticStackedPdfModel:
             parameters
             or {}
         )
+        parameters = self._diffax_parameters(parameters)
         if self._can_use_cuda(parameters, kwargs):
             try:
                 return self._evaluate_cuda(parameters, kwargs)
@@ -1207,6 +1297,7 @@ class StochasticStackedPdfModel:
             parameters
             or {}
         )
+        parameters = self._diffax_parameters(parameters)
 
         self._apply_geometry(
             parameters
@@ -1226,6 +1317,7 @@ class StochasticStackedPdfModel:
             parameters
             or {}
         )
+        parameters = self._diffax_parameters(parameters)
 
         self._apply_geometry(
             parameters
@@ -1245,6 +1337,7 @@ class StochasticStackedPdfModel:
             parameters
             or {}
         )
+        parameters = self._diffax_parameters(parameters)
 
         self._apply_geometry(
             parameters
@@ -1264,6 +1357,7 @@ class StochasticStackedPdfModel:
             parameters
             or {}
         )
+        parameters = self._diffax_parameters(parameters)
 
         self._apply_geometry(
             parameters
@@ -1283,6 +1377,7 @@ class StochasticStackedPdfModel:
             parameters
             or {}
         )
+        parameters = self._diffax_parameters(parameters)
 
         self._apply_geometry(
             parameters

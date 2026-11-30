@@ -1721,6 +1721,23 @@ def _finite_descriptor_rows(
         ]
     )
 
+    # Layer-type mid-plane centering (zero without layer types).
+    _type_table, _row_types, atom_z_offsets = (
+        compiled_geometry.layer_types()
+    )
+
+    delta_fractional[
+        :,
+        2
+    ] -= (
+        atom_z_offsets[
+            neighbor
+        ]
+        - atom_z_offsets[
+            center
+        ]
+    )
+
     center_layer = layer_descriptor_indices[
         center
     ]
@@ -1845,13 +1862,33 @@ def _compile_bulk_atoms(
     shift_v = []
     stack_s = []
     normal_delta = []
+    z_offsets = []
+
+    type_table, row_types, _atom_z_offsets = (
+        compiled_geometry.layer_types()
+    )
 
     for sequence_index, layer in enabled_rows:
-        for source_index in range(
-            source_count
+        type_index = int(
+            row_types[
+                sequence_index
+            ]
+        )
+
+        for source_index in type_table.sites(
+            type_index
         ):
             sequence_indices.append(
                 sequence_index
+            )
+
+            z_offsets.append(
+                float(
+                    type_table.site_offsets[
+                        type_index,
+                        int(source_index),
+                    ]
+                )
             )
 
             source_indices.append(
@@ -1907,6 +1944,11 @@ def _compile_bulk_atoms(
         dtype=float,
     )
 
+    z_offsets = np.asarray(
+        z_offsets,
+        dtype=float,
+    )
+
     lattice_matrix = np.asarray(
         reference_geometry.parent_lattice_matrix,
         dtype=float,
@@ -1950,6 +1992,14 @@ def _compile_bulk_atoms(
         base_cart[
             source_indices
         ]
+        - z_offsets[
+            :,
+            None
+        ]
+        * lattice_matrix[2][
+            None,
+            :
+        ]
         + shift_u[
             :,
             None
@@ -1985,7 +2035,19 @@ def _compile_bulk_atoms(
         @ reference_geometry.stacking_inverse_lattice_matrix
     )
 
-    fractional_stack %= 1.0
+    # Wrap into the reference cell, but keep the integer wrap: the bulk
+    # descriptors rebuild pair vectors from the UNWRAPPED layer positions,
+    # so neighbor images found on wrapped coordinates must be corrected by
+    # (wrap[center] - wrap[neighbor]). Without this, pairs whose two atoms
+    # wrapped differently were off by one stacking period.
+    wrap = np.floor(
+        fractional_stack
+    )
+
+    fractional_stack = (
+        fractional_stack
+        - wrap
+    )
 
     return {
         "sequence_index": np.asarray(
@@ -1997,7 +2059,11 @@ def _compile_bulk_atoms(
         "shift_v": shift_v,
         "stack_s": stack_s,
         "normal_delta": normal_delta,
+        "z_offset": z_offsets,
         "frac_stack": fractional_stack,
+        "wrap": wrap.astype(
+            np.int64
+        ),
     }
 
 
@@ -2077,6 +2143,33 @@ def _bulk_descriptor_rows(
             "The periodic stacked geometry produced no pair topology."
         )
 
+    # Images relative to the unwrapped layer positions (see
+    # _compile_bulk_atoms).
+    bulk_wrap = bulk_atoms.get(
+        "wrap",
+        None,
+    )
+
+    if bulk_wrap is not None:
+        bulk_wrap = np.asarray(
+            bulk_wrap,
+            dtype=np.int64,
+        )
+
+        images = (
+            images.astype(
+                np.int64
+            )
+            - bulk_wrap[
+                neighbor
+            ]
+            + bulk_wrap[
+                center
+            ]
+        ).astype(
+            np.int32
+        )
+
     source_alpha = bulk_atoms[
         "source_index"
     ][
@@ -2110,6 +2203,33 @@ def _bulk_descriptor_rows(
         ]
         - source_fractional[
             source_alpha
+        ]
+    )
+
+    # Layer-type mid-plane centering (zero without layer types).
+    bulk_z_offsets = np.asarray(
+        bulk_atoms.get(
+            "z_offset",
+            np.zeros(
+                len(
+                    bulk_atoms[
+                        "source_index"
+                    ]
+                )
+            ),
+        ),
+        dtype=float,
+    )
+
+    delta_fractional[
+        :,
+        2
+    ] -= (
+        bulk_z_offsets[
+            neighbor
+        ]
+        - bulk_z_offsets[
+            center
         ]
     )
 
@@ -2385,30 +2505,47 @@ def _species_metadata(
         np.int64,
     )
 
-    enabled_sequence_count = sum(
-        1
-        for layer in compiled_geometry.stack_spec.sequence
-        if bool(
-            layer.enabled
-        )
+    # Per period: every enabled row contributes the sites of its layer type
+    # (all source sites when no layer types are used).
+    (
+        type_table,
+        row_types,
+        _atom_z_offsets,
+    ) = compiled_geometry.layer_types()
+
+    site_occurrences = np.zeros(
+        type_table.number_of_sites,
+        dtype=np.int64,
     )
 
-    source_species_counts = np.bincount(
+    for row_index, layer in enumerate(
+        compiled_geometry.stack_spec.sequence
+    ):
+        if bool(
+            layer.enabled
+        ):
+            site_occurrences += type_table.site_masks[
+                int(
+                    row_types[
+                        row_index
+                    ]
+                )
+            ].astype(
+                np.int64
+            )
+
+    bulk_species_counts = np.bincount(
         source_species_id.astype(
             np.int64
+        ),
+        weights=site_occurrences.astype(
+            float
         ),
         minlength=len(
             unique_species
         ),
     ).astype(
         np.int64,
-    )
-
-    bulk_species_counts = (
-        source_species_counts
-        * int(
-            enabled_sequence_count
-        )
     )
 
     return {

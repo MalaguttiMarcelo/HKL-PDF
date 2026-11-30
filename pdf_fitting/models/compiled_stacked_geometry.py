@@ -16,12 +16,15 @@ from pdf_fitting.models.crystallite_shapes import (
 
 from pdf_fitting.models.layer_stacking import (
     LayerStackSpec,
+    LayerTypeTable,
     RealizedLayer,
     absolute_sequence_layers,
+    build_layer_type_table,
     effective_repeat_translation,
     evaluate_stacking_spacing,
     layer_basis,
     selected_layer_indices,
+    sequence_row_type_indices,
     stack_thickness_metrics,
 )
 
@@ -299,6 +302,79 @@ class CompiledStackedGeometry:
     reference_lattice_matrix: np.ndarray
     reference_spacing: float
 
+    def layer_types(
+        self,
+    ) -> tuple[LayerTypeTable, np.ndarray, np.ndarray]:
+        """
+        Resolved layer types: (table, row_type_indices, atom_z_offsets).
+
+        row_type_indices[s] is the layer type of sequence row s;
+        atom_z_offsets[k] is the fractional c offset of compiled atom k
+        (zero everywhere when no layer types are used). Derived from the
+        stack spec, so cached geometries need no extra arrays.
+        """
+        cached = getattr(
+            self,
+            "_layer_type_cache",
+            None,
+        )
+
+        if cached is not None:
+            return cached
+
+        table = build_layer_type_table(
+            self.stack_spec,
+            self.source_fractional,
+        )
+
+        row_types = sequence_row_type_indices(
+            self.stack_spec,
+            table,
+        )
+
+        layer_rows = np.asarray(
+            [
+                int(layer.sequence_index)
+                for layer in self.layers
+            ],
+            dtype=np.int64,
+        )
+
+        descriptor_indices = np.asarray(
+            self.atom_layer_descriptor_indices,
+            dtype=np.int64,
+        )
+
+        if layer_rows.size and descriptor_indices.size:
+            atom_types = row_types[
+                layer_rows[descriptor_indices]
+            ]
+        else:
+            atom_types = np.zeros(
+                descriptor_indices.shape,
+                dtype=np.int64,
+            )
+
+        atom_z_offsets = np.asarray(
+            table.site_offsets[
+                atom_types,
+                np.asarray(
+                    self.atom_source_site_indices,
+                    dtype=np.int64,
+                ),
+            ],
+            dtype=float,
+        )
+
+        cached = (
+            table,
+            row_types,
+            atom_z_offsets,
+        )
+
+        self._layer_type_cache = cached
+
+        return cached
 
     def evaluate(
         self,
@@ -425,9 +501,27 @@ class CompiledStackedGeometry:
             dtype=np.int64,
         )
 
+        (
+            type_table,
+            row_types,
+            atom_z_offsets,
+        ) = self.layer_types()
+
         atom_cart = (
             base_atom_cart[
                 source_indices
+            ]
+            # Layer-type mid-plane centering (zero without layer types).
+            - atom_z_offsets[
+                :,
+                None
+            ]
+            * np.asarray(
+                lattice_matrix[2],
+                dtype=float,
+            )[
+                None,
+                :
             ]
             + np.asarray(
                 self.atom_cell_a,
@@ -611,20 +705,23 @@ class CompiledStackedGeometry:
             determinant
         )
 
-        enabled_sequence_rows = sum(
-            1
-            for layer in self.stack_spec.sequence
-            if bool(
-                layer.enabled
-            )
-        )
+        # Atoms per period: every enabled row contributes the sites of its
+        # layer type (all source sites without layer types).
+        type_site_counts = type_table.site_counts()
 
-        enabled_atoms_per_period = (
-            int(
-                enabled_sequence_rows
-            )
-            * len(
-                self.source_structure.sites
+        enabled_atoms_per_period = int(
+            sum(
+                int(
+                    type_site_counts[
+                        row_types[row_index]
+                    ]
+                )
+                for row_index, layer in enumerate(
+                    self.stack_spec.sequence
+                )
+                if bool(
+                    layer.enabled
+                )
             )
         )
 
@@ -1336,6 +1433,18 @@ def compile_stacked_geometry(
     cell_a_rows = []
     cell_b_rows = []
 
+    # Layer types: each layer only contains the sites of its type, shifted
+    # onto the mid-plane of that type (see layer_stacking.py).
+    type_table = build_layer_type_table(
+        stack_spec,
+        source_fractional,
+    )
+
+    row_types = sequence_row_type_indices(
+        stack_spec,
+        type_table,
+    )
+
     for layer_descriptor_index, layer in enumerate(
         layers
     ):
@@ -1346,6 +1455,33 @@ def compile_stacked_geometry(
             layer_descriptor_index
         ]
 
+        type_index = int(
+            row_types[
+                layer.sequence_index
+            ]
+        )
+
+        type_sites = type_table.sites(
+            type_index
+        )
+
+        type_source_cart = (
+            source_cart[
+                type_sites
+            ]
+            - type_table.site_offsets[
+                type_index,
+                type_sites,
+            ][
+                :,
+                None
+            ]
+            * reference_lattice[2][
+                None,
+                :
+            ]
+        )
+
         for cell_a in range(
             -count_a,
             count_a + 1,
@@ -1355,7 +1491,7 @@ def compile_stacked_geometry(
                 count_b + 1,
             ):
                 positions = (
-                    source_cart
+                    type_source_cart
                     + cell_a
                     * vector_a
                     + cell_b
@@ -1372,9 +1508,11 @@ def compile_stacked_geometry(
                     lattice_matrix=reference_lattice,
                 )
 
-                for source_site_index in np.flatnonzero(
-                    inside
-                ):
+                for source_site_index in type_sites[
+                    np.flatnonzero(
+                        inside
+                    )
+                ]:
                     source_site_rows.append(
                         int(
                             source_site_index

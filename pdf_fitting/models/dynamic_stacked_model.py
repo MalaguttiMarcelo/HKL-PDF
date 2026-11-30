@@ -225,6 +225,13 @@ def _stacking_topology_cache_key(
                     ),
                     0.0,
                 ),
+                "layer_type": str(
+                    layer.get(
+                        "layer_type",
+                        "",
+                    )
+                    or ""
+                ),
             }
         )
 
@@ -1463,18 +1470,28 @@ def _initial_shell_table(
         )
     )
 
-    enabled_sequence_rows = sum(
-        1
-        for layer in topology.geometry.stack_spec.sequence
-        if bool(
-            layer.enabled
-        )
-    )
+    # Each enabled row contributes the sites of its layer type.
+    (
+        type_table,
+        row_types,
+        _atom_z_offsets,
+    ) = topology.geometry.layer_types()
 
-    bulk_atom_count = (
-        enabled_sequence_rows
-        * len(
-            topology.geometry.source_structure.sites
+    type_site_counts = type_table.site_counts()
+
+    bulk_atom_count = int(
+        sum(
+            int(
+                type_site_counts[
+                    row_types[row_index]
+                ]
+            )
+            for row_index, layer in enumerate(
+                topology.geometry.stack_spec.sequence
+            )
+            if bool(
+                layer.enabled
+            )
         )
     )
 
@@ -1593,6 +1610,25 @@ class DynamicStackedPdfModel:
         ] = None,
         topology_margin: float = 1.0,
     ):
+        from pdf_fitting.models.layer_cell import (
+            install_parameter_mapping,
+            prepare_stacking_source,
+        )
+
+        (
+            source_structure,
+            reference_parameters,
+            self.layer_cell_info,
+        ) = prepare_stacking_source(
+            source_structure,
+            stack_spec.normalized(),
+            reference_parameters,
+        )
+        install_parameter_mapping(
+            self,
+            self.layer_cell_info,
+        )
+
         self.pdf_calculator = pdf_calculator
         self.source_structure = source_structure
         self.shape_spec = (
@@ -1796,6 +1832,8 @@ class DynamicStackedPdfModel:
                 f"total={total_topology_build_seconds:.3f} s"
             )
 
+        self._apply_layer_type_composition()
+
         self.pdf_calculator.replace_shell_table(
             initial_shell_table
         )
@@ -1820,6 +1858,44 @@ class DynamicStackedPdfModel:
         self._apply_geometry(
             self.reference_parameters,
             force=True,
+        )
+
+    def _apply_layer_type_composition(
+        self,
+    ) -> None:
+        """
+        With layer types, the composition is that of the stacked layers,
+        not of the whole source cell: every enabled sequence row contributes
+        the sites of its layer type.
+        """
+        (
+            type_table,
+            row_types,
+            _atom_z_offsets,
+        ) = self.compiled_geometry.layer_types()
+
+        calculator = self.pdf_calculator
+
+        if type_table.number_of_types <= 1:
+            if getattr(calculator, "_stacked_site_weights", None) is not None:
+                calculator.set_stacked_site_weights(None)
+            return
+
+        occurrences = np.zeros(
+            type_table.number_of_sites,
+            dtype=np.float64,
+        )
+
+        for row_index, layer in enumerate(
+            self.compiled_geometry.stack_spec.sequence
+        ):
+            if bool(layer.enabled):
+                occurrences += type_table.site_masks[
+                    int(row_types[row_index])
+                ]
+
+        calculator.set_stacked_site_weights(
+            occurrences
         )
 
     def _initialize_dynamic_cuda_pdf_backend(

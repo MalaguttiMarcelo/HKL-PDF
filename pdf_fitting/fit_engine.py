@@ -263,6 +263,10 @@ class FitEngine:
         self.config = config
 
         self.constraints = (config.get('constraints') or {}) if isinstance(config, dict) else {}
+        # Project-level named parameters (bare names); see project.bindings.
+        self._named_parameters = set(
+            (config.get("named_parameters") or []) if isinstance(config, dict) else []
+        )
 
 
         # Normalized refinement config (from [refinement] section if provided)
@@ -300,7 +304,15 @@ class FitEngine:
         self.refine_flags = np.array(
             [bool(config["refinable"].get(p, p in auto_refinable)) for p in self.param_names], dtype=bool
         )
-        
+
+        # Orthogonal layer cell for stacking: c and the angles are fixed by
+        # the layer cell (see models/layer_cell.py), so they cannot refine.
+        if getattr(model, "layer_cell_info", None) is not None:
+            for k, name in enumerate(self.param_names):
+                if name in ("c", "alpha", "beta", "gamma") and self.refine_flags[k]:
+                    print(f"[LAYER CELL] '{name}' is fixed by the orthogonal layer cell: not refined.")
+                    self.refine_flags[k] = False
+
         # Apply [constraints]: constrained params are not refined (they are derived)
         if isinstance(self.constraints, dict) and self.constraints:
             cons_keys = {str(k).strip() for k in self.constraints.keys()}
@@ -540,6 +552,7 @@ class FitEngine:
                 re.match(r"^[xyz]_", self._local_name(name_lc))
                 and bool(refinable.get(key, False))
                 and name_lc not in coord_info
+                and key not in self._named_parameters
             ):
                 refinable[key] = False
                 print(
@@ -847,6 +860,10 @@ class FitEngine:
             # explicit bounds are looked up with the full name.
             full_lc = name_str.lower()
             name_lc = self._local_name(full_lc)
+            if name_str in self._named_parameters:
+                # User-named parameter (latt_a, x_bi, ...): only its own
+                # min / max apply, never defaults guessed from the name.
+                name_lc = ""
 
             # Default lattice safety bounds.
             # Prevent zero or degenerate unit-cell volume.

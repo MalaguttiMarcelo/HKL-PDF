@@ -20,6 +20,15 @@ from .theme import muted_color
 MONO = QtGui.QFont("Consolas")
 MONO.setStyleHint(QtGui.QFont.Monospace)
 
+BOUND_COLOR = "#7c3aed"  # tied / derived parameter values
+CELL_HELP = (
+    "Type a value, or TOPAS-style:\n"
+    "  latt_a 4.71   name this parameter latt_a (same name = same parameter)\n"
+    "  !latt_a 4.71  named, not refined\n"
+    "  = 1 - occ_s2  derive it from an expression\n"
+    "A plain number removes the name / expression again."
+)
+
 
 def fmt_value(value) -> str:
     if value is None:
@@ -138,22 +147,36 @@ class ParamGrid(QtWidgets.QTableWidget):
                 it.setForeground(muted_color())
                 self.setItem(row, 1, it)
 
-                it = QtWidgets.QTableWidgetItem(fmt_value(p.value))
+                binder = self._binder()
+                bound = bool(binder and not lock and binder.is_bound(name))
+                text = binder.display(name, p) if binder and not lock else fmt_value(p.value)
+                it = QtWidgets.QTableWidgetItem(text)
                 it.setFont(MONO)
+                it.setToolTip(CELL_HELP)
                 if lock:
                     it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
                     it.setForeground(muted_color())
+                elif bound:
+                    it.setForeground(QtGui.QColor(BOUND_COLOR))
                 self.setItem(row, 2, it)
 
+                refine = binder.refine_state(name, p) if binder and not lock else bool(p.refine)
                 if lock:
                     it = QtWidgets.QTableWidgetItem("🔒 " + lock)
                     it.setFlags(Qt.ItemIsEnabled)
                     it.setForeground(muted_color())
                     it.setToolTip("Set by the crystal symmetry")
+                elif refine is None:
+                    it = QtWidgets.QTableWidgetItem("=")
+                    it.setFlags(Qt.ItemIsEnabled)
+                    it.setForeground(QtGui.QColor(BOUND_COLOR))
+                    it.setToolTip("Derived from its expression; not refined itself.")
                 else:
                     it = QtWidgets.QTableWidgetItem("")
                     it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable | Qt.ItemIsSelectable)
-                    it.setCheckState(Qt.Checked if p.refine else Qt.Unchecked)
+                    it.setCheckState(Qt.Checked if refine else Qt.Unchecked)
+                    if bound:
+                        it.setToolTip("Refines the named parameter " + binder.binding(name)[1])
                 self.setItem(row, 3, it)
 
                 for col, val in ((4, p.min), (5, p.max)):
@@ -183,26 +206,56 @@ class ParamGrid(QtWidgets.QTableWidget):
         rows = sorted({i.row() for i in self.selectedItems()})
         return [self._names[r] for r in rows if 0 <= r < len(self._names)]
 
+    def _binder(self):
+        """The Binder of the panel this grid sits in (None outside a project panel)."""
+        w = self.parentWidget()
+        while w is not None:
+            b = getattr(w, "binder", None)
+            if b is not None:
+                return b
+            w = w.parentWidget()
+        return None
+
+    def _rerender(self):
+        QtCore.QTimer.singleShot(0, lambda: self.set_rows(self._table, self._names, self._locks))
+
     def _on_item_changed(self, item):
         if self._block:
             return
         row, col = item.row(), item.column()
         if row >= len(self._names):
             return
-        p = self._table.get(self._names[row])
+        name = self._names[row]
+        p = self._table.get(name)
         if p is None:
             return
+        binder = self._binder()
         if col == 3:
-            p.refine = item.checkState() == Qt.Checked
+            on = item.checkState() == Qt.Checked
+            if binder:
+                binder.set_refine(name, p, on)
+            else:
+                p.refine = on
         elif col == 2:
+            if binder:
+                try:
+                    binder.apply(name, p, item.text())
+                except ValueError as exc:
+                    QtWidgets.QToolTip.showText(QtGui.QCursor.pos(), str(exc), self)
+                self._rerender()
+            else:
+                v = parse_number(item.text())
+                p.value = 0.0 if v is None else v
+        elif col in (4, 5):
             v = parse_number(item.text())
-            p.value = 0.0 if v is None else v
-        elif col == 4:
-            v = parse_number(item.text())
-            p.min = v if isinstance(v, float) or v is None else p.min
-        elif col == 5:
-            v = parse_number(item.text())
-            p.max = v if isinstance(v, float) or v is None else p.max
+            lo = v if col == 4 else p.min
+            hi = v if col == 5 else p.max
+            lo = lo if isinstance(lo, float) or lo is None else p.min
+            hi = hi if isinstance(hi, float) or hi is None else p.max
+            if binder:
+                binder.set_bounds(name, p, lo, hi)
+            else:
+                p.min, p.max = lo, hi
         else:
             return
         self.edited.emit()

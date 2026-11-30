@@ -11,6 +11,11 @@ from pymatgen.core.structure import Structure
 from pymatgen.core import Lattice
 from pymatgen.io.cif import CifParser
 
+# CIFs that name a space group but list no symmetry operators.
+from pdf_fitting.cif_symmetry import install as _install_cif_symmetry
+
+_install_cif_symmetry()
+
 
 def parse_cif_number(x: Any) -> Optional[float]:
     """Parse CIF numeric strings like '1.45(8)' -> 1.45."""

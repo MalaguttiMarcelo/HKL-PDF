@@ -14,9 +14,12 @@ from pdf_fitting.models.crystallite_shapes import (
 
 from pdf_fitting.models.layer_stacking import (
     LayerStackSpec,
+    LayerTypeTable,
     RealizedLayer,
+    build_layer_type_table,
     layer_basis,
     stack_thickness_metrics,
+    stochastic_state_type_indices,
 )
 
 from pdf_fitting.models.stacking_disorder import (
@@ -180,6 +183,164 @@ class CompiledStochasticEnsembleGeometry:
     ]
 
     reference_lattice_matrix: np.ndarray
+
+    def layer_types(
+        self,
+    ) -> tuple[LayerTypeTable, np.ndarray]:
+        """
+        Resolved layer types: (table, state_type_indices).
+
+        state_type_indices[s] is the layer type of stochastic state s.
+        """
+        cached = getattr(
+            self,
+            "_layer_type_cache",
+            None,
+        )
+
+        if cached is None:
+            table = build_layer_type_table(
+                self.stack_spec,
+                self.source_fractional,
+            )
+
+            cached = (
+                table,
+                stochastic_state_type_indices(
+                    self.stack_spec,
+                    table,
+                ),
+            )
+
+            self._layer_type_cache = cached
+
+        return cached
+
+    def expected_site_weights(
+        self,
+        state_probability,
+    ) -> np.ndarray:
+        """
+        Expected occurrences of every source site per layer:
+
+            w[i] = sum_s P(s) * [site i belongs to the layer type of s]
+
+        Without layer types this is 1 for every site.
+        """
+        table, state_types = self.layer_types()
+
+        probability = np.asarray(
+            state_probability,
+            dtype=float,
+        ).reshape(-1)
+
+        if probability.size != state_types.size:
+            raise ValueError(
+                "state_probability must have one value per stacking state."
+            )
+
+        total = float(
+            np.sum(probability)
+        )
+
+        if total <= _EPSILON:
+            probability = np.full(
+                state_types.size,
+                1.0 / max(1, state_types.size),
+            )
+        else:
+            probability = probability / total
+
+        return probability @ table.site_masks[
+            state_types
+        ].astype(float)
+
+    def expected_atoms_per_layer(
+        self,
+        state_probability,
+    ) -> float:
+        """
+        Mean atom count of one layer (the number of source sites without
+        layer types).
+        """
+        return float(
+            np.sum(
+                self.expected_site_weights(
+                    state_probability
+                )
+            )
+        )
+
+    def realization_atom_z_offsets(
+        self,
+        realization_index: int,
+    ) -> np.ndarray:
+        """
+        Fractional c offset of every compiled atom of one realization
+        (zero everywhere when no layer types are used).
+        """
+        offsets_cache = getattr(
+            self,
+            "_atom_z_offset_cache",
+            None,
+        )
+
+        if offsets_cache is None:
+            offsets_cache = {}
+            self._atom_z_offset_cache = offsets_cache
+
+        realization_index = int(
+            realization_index
+        )
+
+        cached = offsets_cache.get(
+            realization_index
+        )
+
+        if cached is not None:
+            return cached
+
+        table, state_types = self.layer_types()
+
+        topology = self.realizations[
+            realization_index
+        ]
+
+        layer_states = np.asarray(
+            [
+                int(layer.state)
+                for layer in topology.layers
+            ],
+            dtype=np.int64,
+        )
+
+        descriptor_indices = np.asarray(
+            topology.atom_layer_descriptor_indices,
+            dtype=np.int64,
+        )
+
+        if layer_states.size and descriptor_indices.size:
+            offsets = np.asarray(
+                table.site_offsets[
+                    state_types[
+                        layer_states[descriptor_indices]
+                    ],
+                    np.asarray(
+                        topology.atom_source_site_indices,
+                        dtype=np.int64,
+                    ),
+                ],
+                dtype=float,
+            )
+        else:
+            offsets = np.zeros(
+                descriptor_indices.shape,
+                dtype=float,
+            )
+
+        offsets_cache[realization_index] = offsets
+
+        return offsets
 
     @property
     def ensemble_samples(
@@ -399,9 +560,25 @@ class CompiledStochasticEnsembleGeometry:
             dtype=float,
         )
 
+        atom_z_offsets = self.realization_atom_z_offsets(
+            realization_index
+        )
+
         atom_cart = (
             source_cart[
                 source_indices
+            ]
+            # Layer-type mid-plane centering (zero without layer types).
+            - atom_z_offsets[
+                :,
+                None
+            ]
+            * np.asarray(
+                lattice_matrix[2],
+                dtype=float,
+            )[
+                None,
+                :
             ]
             + atom_cell_a[
                 :,
@@ -605,17 +782,50 @@ class CompiledStochasticEnsembleGeometry:
         ]
 
 
+def stochastic_state_vector_fold(stack_spec) -> Optional[np.ndarray]:
+    """
+    Column index per Markov state for the transition coefficients, or None.
+
+    Only DIFFaX definitions are folded: their state vectors are always
+    computed from the (dx, dy, h) expressions, so states with identical
+    expressions are guaranteed to share the same vector.
+    """
+    diffax = getattr(stack_spec, "diffax", None)
+    if not diffax:
+        return None
+    try:
+        from .diffax_stacking import DiffaxModel
+
+        model = DiffaxModel.from_any(diffax)
+        if model is None:
+            return None
+        classes = model.vector_classes()
+        uids = [str(state.uid) for state in stack_spec.markov_states]
+        if not uids or any(uid not in classes for uid in uids):
+            return None
+        fold = np.asarray([uids.index(classes[uid]) for uid in uids], dtype=np.int64)
+    except Exception:  # noqa: BLE001 - never fold when unsure
+        return None
+    if np.array_equal(fold, np.arange(fold.size)):
+        return None
+    return fold
+
+
 def _layer_descriptors_from_states(
     *,
     realization_index: int,
     states: np.ndarray,
     number_of_states: int,
     labels: List[str],
+    state_fold: Optional[np.ndarray] = None,
 ) -> List[
     CompiledStochasticLayerDescriptor
 ]:
     """
     Build cumulative per-state transition coefficients.
+
+    state_fold[s] is the column that counts the transitions of state s
+    (states that always emit the same vector share one column).
 
     For each layer, transition_coefficients[i] contains how many transitions
     emitted by state i occurred before that layer.
@@ -695,6 +905,8 @@ def _layer_descriptors_from_states(
         if layer_index < states.size - 1:
             counts[
                 state
+                if state_fold is None
+                else int(state_fold[state])
             ] += 1
 
     return output
@@ -1050,10 +1262,25 @@ def _compile_one_realization(
     vector_a: np.ndarray,
     vector_b: np.ndarray,
     normal: np.ndarray,
+    type_table: Optional[LayerTypeTable] = None,
+    state_types: Optional[np.ndarray] = None,
 ) -> CompiledStochasticRealizationTopology:
     """
     Compile atom membership for one frozen stochastic realization.
+
+    With layer types, a layer in state s only contains the sites of the
+    layer type of s, shifted onto the mid-plane of that type.
     """
+    if type_table is None or state_types is None:
+        type_table = build_layer_type_table(
+            stack_spec,
+            source_fractional,
+        )
+
+        state_types = stochastic_state_type_indices(
+            stack_spec,
+            type_table,
+        )
     state_du, state_dv, state_h, state_labels = (
         _generic_state_vectors(
             stack_spec,
@@ -1068,6 +1295,7 @@ def _compile_one_realization(
             state_du.size
         ),
         labels=state_labels,
+        state_fold=stochastic_state_vector_fold(stack_spec),
     )
 
     reference_origins = _reference_layer_origins(
@@ -1157,6 +1385,36 @@ def _compile_one_realization(
             layer_descriptor_index
         ]
 
+        type_index = int(
+            state_types[
+                int(layer.state)
+            ]
+        )
+
+        type_sites = type_table.sites(
+            type_index
+        )
+
+        type_source_cart = (
+            source_cart[
+                type_sites
+            ]
+            - type_table.site_offsets[
+                type_index,
+                type_sites,
+            ][
+                :,
+                None
+            ]
+            * np.asarray(
+                reference_lattice[2],
+                dtype=float,
+            )[
+                None,
+                :
+            ]
+        )
+
         for cell_a in range(
             -count_a,
             count_a + 1,
@@ -1166,7 +1424,7 @@ def _compile_one_realization(
                 count_b + 1,
             ):
                 positions = (
-                    source_cart
+                    type_source_cart
                     + cell_a
                     * vector_a
                     + cell_b
@@ -1183,9 +1441,11 @@ def _compile_one_realization(
                     lattice_matrix=reference_lattice,
                 )
 
-                inside_indices = np.flatnonzero(
-                    inside
-                )
+                inside_indices = type_sites[
+                    np.flatnonzero(
+                        inside
+                    )
+                ]
 
                 for source_site_index in inside_indices:
                     source_rows.append(
@@ -1387,6 +1647,22 @@ def compile_stochastic_ensemble_geometry(
         normal,
     )
 
+    type_table = build_layer_type_table(
+        stack_spec,
+        source_fractional,
+    )
+
+    state_types = stochastic_state_type_indices(
+        stack_spec,
+        type_table,
+    )
+
+    if int(state_types.size) < int(number_of_states):
+        raise ValueError(
+            "The number of stacking states and their layer types "
+            "do not match."
+        )
+
     realizations = []
 
     for realization_index in range(
@@ -1407,6 +1683,8 @@ def compile_stochastic_ensemble_geometry(
             vector_a=vector_a,
             vector_b=vector_b,
             normal=normal,
+            type_table=type_table,
+            state_types=state_types,
         )
 
         realizations.append(

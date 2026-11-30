@@ -1692,10 +1692,9 @@ def build_stochastic_ensemble_shell_table(
             dtype=np.int32,
         )
 
-    source_atom_count = int(
-        len(
-            topology.geometry.source_structure.sites
-        )
+    # Mean atoms per layer (all source sites without layer types).
+    source_atom_count = topology.geometry.expected_atoms_per_layer(
+        state_probability
     )
 
     effective_bulk_atoms = max(

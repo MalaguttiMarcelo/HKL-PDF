@@ -181,6 +181,85 @@ class HighPrecisionFloatDelegate(
             option.rect
         )
 
+WHOLE_STRUCTURE_TEXT = "Whole structure"
+
+
+class LayerTypeDelegate(
+    QtWidgets.QStyledItemDelegate
+):
+    """
+    Combo box for the layer type of a sequence row. The choices are the
+    layer types defined with the layer picker plus the whole structure.
+    """
+
+    def createEditor(
+        self,
+        parent,
+        option,
+        index,
+    ):
+        editor = QtWidgets.QComboBox(
+            parent
+        )
+
+        editor.addItem(
+            WHOLE_STRUCTURE_TEXT,
+            "",
+        )
+
+        model = index.model()
+
+        for label in getattr(
+            model,
+            "layer_type_labels",
+            lambda: [],
+        )():
+            editor.addItem(
+                str(label),
+                str(label),
+            )
+
+        # Commit as soon as a choice is made.
+        editor.activated.connect(
+            lambda _index, widget=editor: self.commitData.emit(widget)
+        )
+
+        return editor
+
+    def setEditorData(
+        self,
+        editor,
+        index,
+    ):
+        current = str(
+            index.model().data(
+                index,
+                Qt.EditRole,
+            )
+            or ""
+        )
+
+        position = editor.findData(
+            current
+        )
+
+        editor.setCurrentIndex(
+            max(0, position)
+        )
+
+    def setModelData(
+        self,
+        editor,
+        model,
+        index,
+    ):
+        model.setData(
+            index,
+            editor.currentData(),
+            Qt.EditRole,
+        )
+
+
 class LayerPlacementTableModel(
     QtCore.QAbstractTableModel
 ):
@@ -216,6 +295,7 @@ class LayerPlacementTableModel(
     COLUMN_Z = 10
     COLUMN_COPIES = 11
     COLUMN_ATOMS = 12
+    COLUMN_TYPE = 13
 
     HEADERS = (
         "On",
@@ -231,6 +311,7 @@ class LayerPlacementTableModel(
         "z / Å",
         "Copies",
         "Atoms",
+        "Layer type",
     )
 
     def __init__(
@@ -264,6 +345,49 @@ class LayerPlacementTableModel(
         self._closure_du = 0.0
         self._closure_dv = 0.0
         self._closure_h = 1.0
+
+        self._layer_type_labels: List[str] = []
+
+    def layer_type_labels(
+        self,
+    ) -> List[str]:
+        return list(
+            self._layer_type_labels
+        )
+
+    def set_layer_type_labels(
+        self,
+        labels,
+    ) -> None:
+        """
+        Set the selectable layer types. Rows that use a type which no longer
+        exists fall back to the whole structure.
+        """
+        self._layer_type_labels = [
+            str(label)
+            for label in (labels or [])
+            if str(label).strip()
+        ]
+
+        known = set(
+            self._layer_type_labels
+        )
+
+        changed = False
+
+        for layer in self._layers:
+            if layer.layer_type and layer.layer_type not in known:
+                layer.layer_type = ""
+                changed = True
+
+        if self.rowCount() > 0:
+            self.dataChanged.emit(
+                self.index(0, self.COLUMN_TYPE),
+                self.index(self.rowCount() - 1, self.COLUMN_TYPE),
+            )
+
+        if changed:
+            self.sequenceEdited.emit()
 
     def rowCount(
         self,
@@ -324,6 +448,8 @@ class LayerPlacementTableModel(
                 "Cumulative normal position in the sequence period.",
                 "Number of visible generated copies.",
                 "Number of visible atoms.",
+                "Atoms used for this layer: the whole structure or a layer "
+                "type picked with 'Pick layers…'.",
             )
 
             if 0 <= section < len(tooltips):
@@ -602,6 +728,12 @@ class LayerPlacementTableModel(
             flags |= Qt.ItemIsUserCheckable
 
         if (
+            column == self.COLUMN_TYPE
+            and not closure_row
+        ):
+            flags |= Qt.ItemIsEditable
+
+        if (
             row > 0
             and column in {
                 self.COLUMN_DU,
@@ -727,6 +859,20 @@ class LayerPlacementTableModel(
             if column == self.COLUMN_ON:
                 return None
 
+            if column == self.COLUMN_TYPE:
+                if closure_row:
+                    return "—"
+
+                label = str(
+                    layer.layer_type
+                    or ""
+                )
+
+                if role == Qt.EditRole:
+                    return label
+
+                return label or WHOLE_STRUCTURE_TEXT
+
             if column == self.COLUMN_ROW:
                 return (
                     "—"
@@ -832,6 +978,7 @@ class LayerPlacementTableModel(
             if column in {
                 self.COLUMN_LAYER,
                 self.COLUMN_TRANSITION,
+                self.COLUMN_TYPE,
             }:
                 return int(
                     Qt.AlignLeft
@@ -924,6 +1071,41 @@ class LayerPlacementTableModel(
         closure_row = self.is_closure_row(
             row
         )
+
+        if (
+            role == Qt.EditRole
+            and column == self.COLUMN_TYPE
+            and not closure_row
+        ):
+            label = str(
+                value
+                or ""
+            ).strip()
+
+            if label and label not in self._layer_type_labels:
+                return False
+
+            layer = self._layers[
+                row
+            ]
+
+            if layer.layer_type == label:
+                return True
+
+            layer.layer_type = label
+
+            self.dataChanged.emit(
+                index,
+                index,
+                [
+                    Qt.DisplayRole,
+                    Qt.EditRole,
+                ],
+            )
+
+            self.sequenceEdited.emit()
+
+            return True
 
         if (
             role == Qt.CheckStateRole

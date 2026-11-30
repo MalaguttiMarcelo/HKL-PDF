@@ -72,6 +72,7 @@ PHASE_SECTIONS = (
     "stacking_vector_search",
     "stacking_refinement",
     "stacking_faults",
+    "topas_stacking",
 )
 
 # Legacy config keys handled explicitly (everything else is kept in
@@ -299,6 +300,10 @@ class Project:
     constraints: Dict[str, str] = field(default_factory=dict)
     datasets: List[Dataset] = field(default_factory=list)
     path: Optional[str] = None  # where it was loaded from / saved to
+    # User-named parameters (TOPAS "prm"), keyed by a bare name such as
+    # "latt_a". Any parameter can be tied to one through a constraint
+    # "ds1.cal.a" = "latt_a"; they are refined like any other parameter.
+    named: Dict[str, Parameter] = field(default_factory=dict)
     # Last calculated fit per dataset (saved_results.encode_dataset_result),
     # shown when the project is opened.
     last_results: Dict[str, Any] = field(default_factory=dict)
@@ -346,8 +351,12 @@ class Project:
         """
         Yield (full name, Parameter, dataset, phase or None).
 
-        Inactive phases are skipped unless active_only is False.
+        Inactive phases are skipped unless active_only is False. Named
+        parameters come first, with a bare name and dataset = phase = None.
         """
+        for name, p in self.named.items():
+            yield name, p, None, None
+
         for ds in self.datasets:
             for name, p in ds.parameters.items():
                 yield f"{ds.id}.{name}", p, ds, None
@@ -378,6 +387,9 @@ class Project:
 
     def find_parameter(self, full_name: str) -> Optional[Parameter]:
         parts = str(full_name).split(".")
+
+        if len(parts) == 1:
+            return self.named.get(parts[0])
 
         try:
             ds = self.dataset(parts[0])
@@ -463,6 +475,21 @@ class Project:
         for angle in ("alpha", "beta", "gamma"):
             initial.setdefault(angle, 90.0)
 
+        # Orthogonal layer cell for stacking: c and the angles are fixed by
+        # the layer cell (only a and b map onto it), so they cannot refine.
+        stacking_section = (phase.sections or {}).get("layer_stacking") or {}
+        if isinstance(stacking_section, dict) and stacking_section.get("enabled") not in (False, "false", "False", 0):
+            from pdf_fitting.models.layer_stacking import _normalize_layer_cell, _decode_structured_ini_value
+
+            raw_cell = stacking_section.get("layer_cell")
+            if not isinstance(raw_cell, dict):
+                raw_cell = _decode_structured_ini_value(raw_cell, {})
+            if _normalize_layer_cell(raw_cell):
+                for name in ("c", "alpha", "beta", "gamma"):
+                    if refinable.get(name):
+                        print(f"[LAYER CELL] '{name}' is fixed by the orthogonal layer cell: not refined.")
+                    refinable[name] = False
+
         refinement = dict(self.refinement)
         refinement.update(phase.settings)
 
@@ -526,6 +553,7 @@ class Project:
             "name": self.name,
             "refinement": copy.deepcopy(self.refinement),
             "constraints": dict(self.constraints),
+            **({"named_parameters": _params_to_json(self.named)} if self.named else {}),
             "datasets": [ds.to_json() for ds in self.datasets],
             **({"last_results": copy.deepcopy(self.last_results)} if self.last_results else {}),
             **({"last_uncertainty": copy.deepcopy(self.last_uncertainty)} if self.last_uncertainty else {}),
@@ -548,6 +576,7 @@ class Project:
             name=str(data.get("name", "Untitled project")),
             refinement=dict(data.get("refinement", {}) or {}),
             constraints={str(k): str(v) for k, v in (data.get("constraints", {}) or {}).items()},
+            named=_params_from_json(data.get("named_parameters", {}) or {}),
             datasets=[Dataset.from_json(d) for d in data.get("datasets", []) or []],
             path=path,
             last_results=dict(data.get("last_results", {}) or {}),

@@ -5,6 +5,44 @@ All notable changes to HKL-PDF are documented in this file.
 The project follows the principles of
 [Keep a Changelog](https://keepachangelog.com/).
 
+## Unreleased
+
+### Added
+
+- Layer types: chemically or structurally different layers picked from the
+  source CIF (**Pick layers…**) and used per sequence row or stochastic
+  state. The composition and number density follow the expected layer
+  types.
+- Orthogonal layer cell: one bonded layer rotated into an orthogonal cell
+  ($a'=\lvert\mathbf{a}\rvert$, $b'=\lvert\mathbf{b}\rvert\sin\gamma$,
+  $z\parallel\mathbf{a}\times\mathbf{b}$) for stacking; optional CIF export.
+- DIFFaX / TOPAS stacking editor: layers, transitions with probability and
+  vector expressions, grid variables, and a probability heat map. A
+  transition model is mapped exactly onto a Markov chain with one state per
+  transition.
+- TOPAS-compatible bulk stacking mode (**TOPAS stacking (bulk)** page): the
+  supercell ensemble of a TOPAS `generate_stack_sequences` block, import from
+  and export to TOPAS INP files, optional sphere envelope and SAXS belly,
+  `#list` and parameter grid scans.
+- Per-element-pair $\delta_1$/$\delta_2$ in the TOPAS-compatible mode.
+
+### Changed
+
+- Shell tables: `shell_direction` is renamed `shell_recip_hkl` (the
+  reciprocal-lattice $(hkl)$ parallel to the pair vector). The unused legacy
+  `shell_hkl` label is no longer stored, and the h, k, l columns were removed
+  from the finite-shape CSV exports (dir_h, dir_k, dir_l remain). Caches of
+  version 0.2 still load.
+- Documentation: equations rewritten with an explicit notation for $[uvw]$,
+  $(hkl)$ and Cartesian pair vectors; the direction-dependent baseline
+  $\bar\gamma(r)$; the closed-form lognormal size averages; and the stacking
+  equations (transition vectors, frozen realisations, compiled topology).
+
+### Fixed
+
+- Bulk pair wrapping in deterministic stacked models. Results of earlier
+  stacked fits can change slightly.
+
 ## 0.2.0 — 2026-11-23
 
 ### Added

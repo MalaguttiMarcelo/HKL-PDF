@@ -49,10 +49,19 @@ from .generated_layer_table_model import (
 from .layer_table_model import (
     HighPrecisionFloatDelegate,
     LayerPlacementTableModel,
+    LayerTypeDelegate,
+    WHOLE_STRUCTURE_TEXT,
 )
 
 from .renderer import (
     FiniteCrystallitePreview,
+)
+
+from .atom_style import (
+    COLOR_BLEND,
+    COLOR_MAJOR,
+    COLOR_RANDOM,
+    legend_html,
 )
 
 from .state import (
@@ -107,7 +116,13 @@ class FiniteCrystalliteBuilderDialog(
             parent
         )
 
+        # The structure file as read (parent cell). self.structure is the
+        # stacking source: the parent, or the orthogonal layer cell built
+        # from it (see models/layer_cell.py). The CIF is never modified.
+        self._parent_structure = structure
         self.structure = structure
+        self._layer_cell: Dict[str, Any] = {}
+        self._layer_cell_info: Optional[Dict[str, Any]] = None
 
         self.state = (
             FiniteCrystalliteState.from_dict(
@@ -186,6 +201,32 @@ class FiniteCrystalliteBuilderDialog(
         self._generic_markov_start_state = int(
             loaded_stack_spec.markov_start_state
         )
+
+        # DIFFaX / TOPAS definition (empty = not used) and the current phase
+        # parameter values (for its prm table).
+        self._diffax = dict(loaded_stack_spec.diffax or {})
+        self._current_parameters = dict(
+            initial_state.get("current_parameters", {}) or {}
+        )
+
+        # Orthogonal layer cell (stacking only).
+        self._set_layer_cell(
+            dict(loaded_stack_spec.layer_cell or {}),
+            refresh=False,
+        )
+
+        # Layer types picked from the source structure (list of dicts).
+        self._layer_types = [
+            definition.to_dict()
+            for definition in loaded_stack_spec.layer_types
+        ]
+
+        self._initial_state_layer_types = (
+            str(loaded_stack_spec.state_a_layer_type or ""),
+            str(loaded_stack_spec.state_b_layer_type or ""),
+        )
+
+        self._layer_picker = None
 
         self._generic_markov_states = [
             state.to_dict()
@@ -1248,6 +1289,41 @@ class FiniteCrystalliteBuilderDialog(
             "Color atoms by sequence row"
         )
 
+        self.combo_atom_colors = QtWidgets.QComboBox()
+        self.combo_atom_colors.addItem(
+            "Element — mixed sites: random occupancy realization",
+            COLOR_RANDOM,
+        )
+        self.combo_atom_colors.addItem(
+            "Element — mixed sites: blended colour",
+            COLOR_BLEND,
+        )
+        self.combo_atom_colors.addItem(
+            "Element — mixed sites: majority element",
+            COLOR_MAJOR,
+        )
+        self.combo_atom_colors.setToolTip(
+            "Element colours as in the unit-cell viewer.\n"
+            "Mixed or partially occupied sites (e.g. Bi 0.67 / Te 0.33):\n"
+            "  random: every atom of the crystallite takes one species with "
+            "the site occupancies (vacancies are left empty) — one realization "
+            "of the disorder;\n"
+            "  blended: the occupancy-weighted colour;\n"
+            "  majority: the colour of the main species.\n"
+            "'Color atoms by sequence row' overrides the element colours."
+        )
+
+        self.spin_atom_size = QtWidgets.QDoubleSpinBox()
+        self.spin_atom_size.setRange(0.1, 3.0)
+        self.spin_atom_size.setDecimals(2)
+        self.spin_atom_size.setSingleStep(0.1)
+        self.spin_atom_size.setValue(1.0)
+        self.spin_atom_size.setToolTip("Sphere size relative to the viewer's display radii.")
+
+        self.label_atom_legend = QtWidgets.QLabel()
+        self.label_atom_legend.setWordWrap(True)
+        self.label_atom_legend.setTextFormat(Qt.RichText)
+
         self.chk_show_parent_unit_cell = QtWidgets.QCheckBox(
             "Show parent unit cell"
         )
@@ -1316,6 +1392,21 @@ class FiniteCrystalliteBuilderDialog(
 
         display_layout.addRow(
             self.chk_color_stacking_layers
+        )
+
+        display_layout.addRow(
+            "Atom colours:",
+            self.combo_atom_colors,
+        )
+
+        display_layout.addRow(
+            "Atom size:",
+            self.spin_atom_size,
+        )
+
+        display_layout.addRow(
+            "Legend:",
+            self.label_atom_legend,
         )
 
         display_layout.addRow(
@@ -1484,15 +1575,22 @@ class FiniteCrystalliteBuilderDialog(
             2,
         )
 
-        export_layout.addWidget(
-            self.btn_export_transition_csv,
-            1,
-            1,
+        # TOPAS stacking-fault input (generate_stack_sequences + layer
+        # include files) from the current stacking model.
+        self.btn_export_topas = QtWidgets.QPushButton(
+            "Export TOPAS stacking-fault input (.inp + layer .inc)..."
+        )
+        self.btn_export_topas.setToolTip(
+            "Write a TOPAS input with generate_stack_sequences for the current "
+            "stacking model (periodic sequence, A/B or generic Markov), the "
+            "stacking-vector and probability prms, and one .inc file per layer "
+            "type (site ... layer <L>). Complete the xdd block (instrument, "
+            "background, wavelength) before running TOPAS."
         )
 
         export_layout.addWidget(
-            self.btn_export_preview_png,
-            2,
+            self.btn_export_topas,
+            4,
             0,
             1,
             2,
@@ -1623,6 +1721,84 @@ class FiniteCrystalliteBuilderDialog(
             enable_group
         )
 
+        # ---------------------------------------------------------
+        # Layer types picked from the structure
+        # ---------------------------------------------------------
+        layer_types_group = QtWidgets.QGroupBox(
+            "Layers (atoms of each stacked layer)"
+        )
+
+        layer_types_layout = QtWidgets.QGridLayout(
+            layer_types_group
+        )
+
+        self.label_layer_types = QtWidgets.QLabel()
+        self.label_layer_types.setWordWrap(
+            True
+        )
+
+        self.btn_pick_layers = QtWidgets.QPushButton(
+            "Pick layers…"
+        )
+        self.btn_pick_layers.setToolTip(
+            "Open a 3D window to select, with the mouse, the atoms of each "
+            "layer of the structure. Every sequence row or stacking state "
+            "can then use one of these layers.\n"
+            "The window can also detect a bonded layer automatically and "
+            "use it in an orthogonal cell (alpha = beta = gamma = 90) for "
+            "the stacking, or export that cell as a CIF."
+        )
+
+        self.btn_clear_layer_types = QtWidgets.QPushButton(
+            "Use whole structure"
+        )
+        self.btn_clear_layer_types.setToolTip(
+            "Forget the picked layers: every layer is the whole input "
+            "structure again."
+        )
+
+        layer_types_layout.addWidget(
+            self.label_layer_types,
+            0,
+            0,
+            1,
+            3,
+        )
+        layer_types_layout.addWidget(
+            self.btn_pick_layers,
+            1,
+            0,
+        )
+        layer_types_layout.addWidget(
+            self.btn_clear_layer_types,
+            1,
+            1,
+        )
+
+        self.btn_clear_layer_cell = QtWidgets.QPushButton(
+            "Use original cell"
+        )
+        self.btn_clear_layer_cell.setToolTip(
+            "Stop using the orthogonal layer cell: stack the structure in "
+            "the cell of the structure file again."
+        )
+        self.btn_clear_layer_cell.clicked.connect(
+            self._clear_layer_cell
+        )
+        layer_types_layout.addWidget(
+            self.btn_clear_layer_cell,
+            1,
+            2,
+        )
+        layer_types_layout.setColumnStretch(
+            3,
+            1,
+        )
+
+        upper_layout.addWidget(
+            layer_types_group
+        )
+
         stochastic_group = QtWidgets.QGroupBox(
             "Stacking model"
         )
@@ -1734,6 +1910,15 @@ class FiniteCrystalliteBuilderDialog(
 
         self.btn_edit_generic_markov_states = QtWidgets.QPushButton(
             "Edit generic Markov states and probabilities..."
+        )
+
+        self.btn_edit_diffax = QtWidgets.QPushButton(
+            "DIFFaX / TOPAS stacking editor (layers, transitions, P grid)..."
+        )
+        self.btn_edit_diffax.setToolTip(
+            "Define the stacking like in DIFFaX or a TOPAS generate_stack_sequences "
+            "block: layers, transitions with probability and dx/dy/h expressions, "
+            "grid variables (e.g. P_alt × f_slip) and prm parameters."
         )
 
 
@@ -1973,6 +2158,34 @@ class FiniteCrystalliteBuilderDialog(
 
         stochastic_layout.addWidget(
             QtWidgets.QLabel(
+                "Layer"
+            ),
+            6,
+            4,
+        )
+
+        self.combo_state_a_layer_type = self._make_layer_type_combo(
+            self._initial_state_layer_types[0]
+        )
+
+        self.combo_state_b_layer_type = self._make_layer_type_combo(
+            self._initial_state_layer_types[1]
+        )
+
+        stochastic_layout.addWidget(
+            self.combo_state_a_layer_type,
+            7,
+            4,
+        )
+
+        stochastic_layout.addWidget(
+            self.combo_state_b_layer_type,
+            8,
+            4,
+        )
+
+        stochastic_layout.addWidget(
+            QtWidgets.QLabel(
                 "A emits:"
             ),
             7,
@@ -2048,8 +2261,16 @@ class FiniteCrystalliteBuilderDialog(
         )
 
         stochastic_layout.addWidget(
-            self.label_stochastic_summary,
+            self.btn_edit_diffax,
             12,
+            0,
+            1,
+            4,
+        )
+
+        stochastic_layout.addWidget(
+            self.label_stochastic_summary,
+            13,
             0,
             1,
             4,
@@ -2771,6 +2992,15 @@ class FiniteCrystalliteBuilderDialog(
                 self.layer_float_delegate,
             )
 
+        self.layer_type_delegate = LayerTypeDelegate(
+            self.layer_table
+        )
+
+        self.layer_table.setItemDelegateForColumn(
+            self.layer_table_model.COLUMN_TYPE,
+            self.layer_type_delegate,
+        )
+
         self.layer_table.setSelectionBehavior(
             QtWidgets.QAbstractItemView.SelectRows
         )
@@ -2894,6 +3124,11 @@ class FiniteCrystalliteBuilderDialog(
                 column,
                 72,
             )
+
+        self.layer_table.setColumnWidth(
+            self.layer_table_model.COLUMN_TYPE,
+            130,
+        )
 
         header.setStretchLastSection(
             False
@@ -3379,6 +3614,7 @@ class FiniteCrystalliteBuilderDialog(
             self.state.stacking_state_b_h
         )
 
+        self._refresh_layer_type_widgets()
 
         self._update_stochastic_controls()
 
@@ -3659,17 +3895,26 @@ class FiniteCrystalliteBuilderDialog(
                 self._update_candidate_count
             )
 
+        # Display-only toggles: show / hide what is drawn, no rebuild.
         for widget in (
             self.chk_show_shape_surface,
             self.chk_show_shape_axes,
             self.chk_show_atoms,
         ):
             widget.toggled.connect(
-                self.schedule_preview_update
+                self._apply_display_toggles
             )
 
         self.spin_shape_opacity.valueChanged.connect(
-            self.schedule_preview_update
+            self._apply_display_toggles
+        )
+
+        self.combo_atom_colors.currentIndexChanged.connect(
+            self._on_atom_style_changed
+        )
+
+        self.spin_atom_size.valueChanged.connect(
+            self._on_atom_style_changed
         )
         self.spin_atom_limit.valueChanged.connect(
             self.schedule_preview_update
@@ -3743,6 +3988,29 @@ class FiniteCrystalliteBuilderDialog(
             self._on_layer_sequence_edited
         )
 
+        # Enabling / disabling stacking switches the whole model (controls,
+        # Axis 3 meaning, preview). The stacking model itself is kept in the
+        # dialog, so enabling again restores it unchanged.
+        self.chk_stacking_enabled.toggled.connect(
+            self._on_stacking_enabled_toggled
+        )
+
+        self.btn_pick_layers.clicked.connect(
+            self._open_layer_picker
+        )
+
+        self.btn_clear_layer_types.clicked.connect(
+            self._clear_layer_types
+        )
+
+        for combo in (
+            self.combo_state_a_layer_type,
+            self.combo_state_b_layer_type,
+        ):
+            combo.currentIndexChanged.connect(
+                lambda _index: self.schedule_preview_update()
+            )
+
         self.btn_add_before.clicked.connect(
             self._add_before
         )
@@ -3810,6 +4078,10 @@ class FiniteCrystalliteBuilderDialog(
         )
         self.btn_export_stacked_xyz.clicked.connect(
             self._export_stacked_particle_xyz
+        )
+
+        self.btn_export_topas.clicked.connect(
+            self._export_topas_stacking
         )
 
         self.btn_export_prism_periodic_cif.clicked.connect(
@@ -4023,6 +4295,578 @@ class FiniteCrystalliteBuilderDialog(
             self._open_generic_markov_editor
         )
 
+        self.btn_edit_diffax.clicked.connect(
+            self._open_diffax_editor
+        )
+
+
+    # =================================================================
+    # Layer types
+    # =================================================================
+
+    def _layer_type_labels(
+        self,
+    ) -> list:
+        return [
+            str(
+                definition.get(
+                    "label",
+                    "",
+                )
+            )
+            for definition in getattr(
+                self,
+                "_layer_types",
+                [],
+            )
+            if str(
+                definition.get(
+                    "label",
+                    "",
+                )
+            ).strip()
+        ]
+
+    def _make_layer_type_combo(
+        self,
+        current: str = "",
+    ) -> QtWidgets.QComboBox:
+        combo = QtWidgets.QComboBox()
+        self._fill_layer_type_combo(
+            combo,
+            current,
+        )
+        combo.setToolTip(
+            "Atoms of a layer in this state: the whole structure or a "
+            "layer picked with 'Pick layers…'."
+        )
+        return combo
+
+    def _fill_layer_type_combo(
+        self,
+        combo: QtWidgets.QComboBox,
+        current: str = "",
+    ) -> None:
+        combo.blockSignals(
+            True
+        )
+        combo.clear()
+        combo.addItem(
+            WHOLE_STRUCTURE_TEXT,
+            "",
+        )
+        for label in self._layer_type_labels():
+            combo.addItem(
+                label,
+                label,
+            )
+        position = combo.findData(
+            str(
+                current
+                or ""
+            )
+        )
+        combo.setCurrentIndex(
+            max(
+                0,
+                position,
+            )
+        )
+        combo.blockSignals(
+            False
+        )
+
+    def _refresh_layer_type_widgets(
+        self,
+    ) -> None:
+        labels = self._layer_type_labels()
+
+        self.layer_table_model.set_layer_type_labels(
+            labels
+        )
+
+        for combo in (
+            self.combo_state_a_layer_type,
+            self.combo_state_b_layer_type,
+        ):
+            self._fill_layer_type_combo(
+                combo,
+                str(
+                    combo.currentData()
+                    or ""
+                ),
+            )
+
+        # Markov states that refer to a removed layer type fall back to the
+        # whole structure.
+        known = set(
+            labels
+        )
+
+        for state in getattr(
+            self,
+            "_generic_markov_states",
+            [],
+        ):
+            if str(
+                state.get(
+                    "layer_type",
+                    "",
+                )
+                or ""
+            ) not in known:
+                state["layer_type"] = ""
+
+        info = self._layer_cell_info
+        cell_text = ""
+        if info is not None:
+            cell_text = (
+                "<b>Orthogonal layer cell</b> (stacking only, the structure "
+                f"file is unchanged): a = {info['a']:.4f} Å, "
+                f"b = {info['b']:.4f} Å, c = {info['c']:.4f} Å, "
+                f"90/90/90, {info['n_atoms']} atoms. The phase a and b map "
+                "onto it; c and the angles are fixed.<br>"
+            )
+
+        if hasattr(self, "btn_clear_layer_cell"):
+            self.btn_clear_layer_cell.setVisible(info is not None)
+
+        if not labels:
+            self.label_layer_types.setText(
+                cell_text +
+                "Every layer is the <b>whole input structure</b>. Use "
+                "<b>Pick layers…</b> when the structure file contains "
+                "several layers (or different layers to stack)."
+            )
+        else:
+            counts = ", ".join(
+                f"{definition.get('label')} "
+                f"({len(definition.get('site_indices', []))} atoms)"
+                for definition in self._layer_types
+            )
+            self.label_layer_types.setText(
+                cell_text +
+                f"<b>{len(labels)} layer(s)</b>: {counts}. Choose the "
+                "layer of each row in the <b>Layer type</b> column of the "
+                "sequence, or per state for the stochastic models."
+            )
+
+        self.btn_clear_layer_types.setEnabled(
+            bool(
+                labels
+            )
+        )
+
+    def _clear_layer_types(
+        self,
+    ) -> None:
+        if not self._layer_types:
+            return
+
+        answer = QtWidgets.QMessageBox.question(
+            self,
+            "Use whole structure",
+            "Forget the picked layers? Every layer becomes the whole input "
+            "structure again.",
+        )
+
+        if answer != QtWidgets.QMessageBox.Yes:
+            return
+
+        self._layer_types = []
+        self._refresh_layer_type_widgets()
+        self.schedule_preview_update()
+
+    def _open_layer_picker(
+        self,
+    ) -> None:
+        if self.structure is None:
+            QtWidgets.QMessageBox.information(
+                self,
+                "Pick layers",
+                "Load a structure file first.",
+            )
+            return
+
+        from .layer_picker import (
+            LayerPickerDialog,
+        )
+
+        # The picker always shows the structure file (parent cell). Picked
+        # layer types refer to its sites, so they are only passed when the
+        # stacking uses the parent cell.
+        picker = LayerPickerDialog(
+            self,
+            structure=self._parent_structure,
+            layer_types=(
+                []
+                if self._layer_cell
+                else list(
+                    self._layer_types
+                )
+            ),
+            layer_cell=dict(
+                self._layer_cell
+            ),
+        )
+
+        picker.layersAccepted.connect(
+            self._on_layers_picked
+        )
+        picker.layerCellAccepted.connect(
+            self._on_layer_cell_picked
+        )
+
+        self._layer_picker = picker
+        picker.show()
+
+    def _on_layers_picked(
+        self,
+        layer_types: list,
+        build_parent_sequence: bool,
+    ) -> None:
+        # Layer types picked in the parent cell: back to the parent cell.
+        if self._layer_cell:
+            self._set_layer_cell({}, refresh=False)
+
+        self._layer_types = [
+            dict(
+                definition
+            )
+            for definition in (
+                layer_types
+                or []
+            )
+        ]
+
+        self._refresh_layer_type_widgets()
+
+        if build_parent_sequence and self._layer_types:
+            try:
+                self._apply_parent_cell_stacking()
+            except Exception as exc:
+                import traceback
+
+                traceback.print_exc()
+
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    "Pick layers",
+                    "The layers were stored, but the stacking could not "
+                    f"be built from the parent cell:\n{exc}",
+                )
+
+        # Show the new stack completely.
+        self._has_fitted_scene = False
+        self.schedule_preview_update()
+
+    def _set_layer_cell(
+        self,
+        layer_cell: Dict[str, Any],
+        refresh: bool = True,
+    ) -> bool:
+        """
+        Use (or stop using, with {}) the orthogonal layer cell as the
+        stacking source structure. Returns False when it could not be built.
+        """
+        from pdf_fitting.models.layer_cell import (
+            build_layer_cell,
+            normalize_layer_cell,
+        )
+
+        spec = normalize_layer_cell(layer_cell)
+        structure = self._parent_structure
+        info = None
+        ok = True
+
+        if spec and structure is not None:
+            try:
+                structure, info = build_layer_cell(
+                    self._parent_structure,
+                    spec["site_indices"],
+                    spec["c_shifts"],
+                    spec["padding"],
+                )
+            except Exception as exc:  # noqa: BLE001
+                print(f"[LAYER CELL] Could not build the layer cell: {exc}", flush=True)
+                if refresh:
+                    QtWidgets.QMessageBox.warning(
+                        self,
+                        "Orthogonal layer cell",
+                        f"The layer cell could not be built:\n{exc}",
+                    )
+                spec, structure, info, ok = {}, self._parent_structure, None, False
+
+        self._layer_cell = dict(spec)
+        self._layer_cell_info = info
+        self.structure = structure
+
+        if refresh:
+            self._refresh_layer_type_widgets()
+            self._has_fitted_scene = False
+            self.schedule_preview_update()
+
+        return ok
+
+    def _clear_layer_cell(
+        self,
+    ) -> None:
+        if not self._layer_cell:
+            return
+
+        answer = QtWidgets.QMessageBox.question(
+            self,
+            "Use original cell",
+            "Stop using the orthogonal layer cell? The stacking uses the "
+            "cell of the structure file again and the layer list is "
+            "cleared.",
+        )
+
+        if answer != QtWidgets.QMessageBox.Yes:
+            return
+
+        self._layer_types = []
+        self._set_layer_cell({})
+
+    def _on_layer_cell_picked(
+        self,
+        layer_cell: dict,
+        build_parent_sequence: bool,
+    ) -> None:
+        if not self._set_layer_cell(dict(layer_cell or {}), refresh=True):
+            return
+
+        # The layer cell holds one layer: one layer type with all its atoms.
+        self._layer_types = [
+            {
+                "label": "L1",
+                "site_indices": list(
+                    range(
+                        len(self.structure)
+                    )
+                ),
+            }
+        ]
+
+        self._refresh_layer_type_widgets()
+
+        if build_parent_sequence:
+            try:
+                self._apply_parent_cell_stacking()
+            except Exception as exc:
+                import traceback
+
+                traceback.print_exc()
+
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    "Orthogonal layer cell",
+                    "The layer cell is used, but the stacking could not be "
+                    f"built from the parent cell:\n{exc}",
+                )
+
+        self._has_fitted_scene = False
+        self.schedule_preview_update()
+
+    def _apply_parent_cell_stacking(
+        self,
+    ) -> None:
+        """
+        Set the current stacking model so that it reproduces the parent
+        cell with the picked layers.
+        """
+        from pdf_fitting.models.layer_stacking import (
+            parent_cell_layer_stack,
+        )
+
+        lattice_matrix = self.structure.lattice.matrix
+        if self._layer_cell_info is not None:
+            # Layer cell: the parent c vector, in the layer frame, joins
+            # consecutive layers (reproduces the parent crystal).
+            from pdf_fitting.models.layer_cell import parent_stack_lattice
+
+            lattice_matrix = parent_stack_lattice(self._layer_cell_info)
+
+        built = parent_cell_layer_stack(
+            self.structure.frac_coords,
+            lattice_matrix,
+            self._layer_types,
+        )
+
+        order = list(
+            built["order"]
+        )
+        transitions = list(
+            built["transitions"]
+        )
+
+        self.chk_stacking_enabled.setChecked(
+            True
+        )
+
+        model = str(
+            self.combo_stacking_model.currentData()
+            or "periodic_sequence"
+        )
+
+        # Periodic sequence: always prepared, so it is ready when the user
+        # switches model.
+        vector_index = self.combo_vector_mode.findData(
+            "incremental"
+        )
+        if vector_index >= 0:
+            self.combo_vector_mode.setCurrentIndex(
+                vector_index
+            )
+
+        spacing_index = self.combo_spacing_mode.findData(
+            "independent"
+        )
+        if spacing_index >= 0:
+            self.combo_spacing_mode.setCurrentIndex(
+                spacing_index
+            )
+
+        self.spin_nominal_spacing.setValue(
+            float(
+                built["nominal_spacing"]
+            )
+        )
+
+        self.layer_table_model.set_nominal_spacing(
+            float(
+                built["nominal_spacing"]
+            )
+        )
+
+        # The sequence setter resets the repeat translation: set it first.
+        self._set_generated_sequence(
+            list(
+                built["sequence"]
+            )
+        )
+
+        for attribute, key in (
+            ("spin_repeat_period", "repeat_period"),
+            ("spin_repeat_shift_u", "repeat_shift_u"),
+            ("spin_repeat_shift_v", "repeat_shift_v"),
+        ):
+            widget = getattr(
+                self,
+                attribute,
+                None,
+            )
+            if widget is not None:
+                widget.setValue(
+                    float(
+                        built[key]
+                    )
+                )
+
+
+        # Correlated A/B: the first two layers become states A and B. The
+        # current state emits the vector to the next layer.
+        if len(order) >= 2:
+            (
+                a_du,
+                a_dv,
+                a_h,
+            ) = transitions[0]
+
+            (
+                b_du,
+                b_dv,
+                b_h,
+            ) = transitions[1] if len(order) == 2 else transitions[0]
+
+            self.spin_state_a_du.setValue(a_du)
+            self.spin_state_a_dv.setValue(a_dv)
+            self.spin_state_a_h.setValue(a_h)
+            self.spin_state_b_du.setValue(b_du)
+            self.spin_state_b_dv.setValue(b_dv)
+            self.spin_state_b_h.setValue(b_h)
+
+            self._fill_layer_type_combo(
+                self.combo_state_a_layer_type,
+                order[0],
+            )
+            self._fill_layer_type_combo(
+                self.combo_state_b_layer_type,
+                order[1],
+            )
+
+        # Generic Markov: one state per layer, cyclic chain = parent cell.
+        number = len(order)
+
+        self._generic_markov_states = [
+            {
+                "label": str(label),
+                "du": float(transitions[index][0]),
+                "dv": float(transitions[index][1]),
+                "h": float(transitions[index][2]),
+                "layer_type": str(label),
+            }
+            for index, label in enumerate(order)
+        ]
+
+        matrix = np.zeros(
+            (
+                number,
+                number,
+            ),
+            dtype=float,
+        )
+
+        for index in range(number):
+            matrix[index, (index + 1) % number] = 1.0
+
+        self._generic_markov_transition_matrix = matrix.tolist()
+        self._generic_markov_probability_controls = []
+        self._generic_markov_start_state = 0
+
+        print(
+            "[LAYER PICKER] Parent-cell stacking: "
+            f"order={order}, model={model}, "
+            f"spacing={built['nominal_spacing']:.6g} Å",
+            flush=True,
+        )
+
+        self._update_stochastic_controls()
+
+    def _open_diffax_editor(self) -> None:
+        from pdf_fitting.models.diffax_stacking import DiffaxModel
+
+        from .diffax_editor import DiffaxEditorDialog
+
+        dialog = DiffaxEditorDialog(
+            self,
+            model=DiffaxModel.from_any(self._diffax),
+            layer_types=[
+                str(d.get("label", ""))
+                for d in (self._layer_types or [])
+                if isinstance(d, dict)
+            ],
+            current_parameters=self._current_parameters,
+        )
+        if dialog.exec() != QtWidgets.QDialog.Accepted:
+            return
+        if dialog.cleared:
+            self._diffax = {}
+            self.schedule_preview_update()
+            return
+        model = dialog.model()
+        self._diffax = model.to_dict()
+        compiled = model.compile(parameters=self._current_parameters)
+        self._generic_markov_states = list(compiled["markov_states"])
+        self._generic_markov_transition_matrix = list(compiled["markov_transition_matrix"])
+        self._generic_markov_probability_controls = []
+        self._generic_markov_start_state = int(compiled["markov_start_state"])
+        index = self.combo_stacking_model.findData("generic_markov")
+        if index >= 0:
+            self.combo_stacking_model.setCurrentIndex(index)
+        self._stochastic_preview_uniforms = None
+        self._stochastic_preview_uniforms_key = None
+        self.schedule_preview_update()
 
     def _open_generic_markov_editor(
         self,
@@ -4031,6 +4875,10 @@ class FiniteCrystalliteBuilderDialog(
         Edit generic Markov states, vector refinement, probability grids,
         ensemble settings, and preview randomization.
         """
+        if getattr(self, "_diffax", None):
+            # The states come from the DIFFaX definition (one per transition).
+            self._open_diffax_editor()
+            return
         if (
             self.combo_stacking_model.currentData()
             != "generic_markov"
@@ -4794,13 +5642,14 @@ class FiniteCrystalliteBuilderDialog(
 
         state_identity_table = QtWidgets.QTableWidget(
             number_of_states,
-            2,
+            3,
         )
 
         state_identity_table.setHorizontalHeaderLabels(
             [
                 "State label",
                 "State UID",
+                "Layer type",
             ]
         )
 
@@ -4840,6 +5689,18 @@ class FiniteCrystalliteBuilderDialog(
                 state_index,
                 1,
                 uid_item,
+            )
+
+            state_identity_table.setCellWidget(
+                state_index,
+                2,
+                self._make_layer_type_combo(
+                    getattr(
+                        state,
+                        "layer_type",
+                        "",
+                    )
+                ),
             )
 
         state_identity_layout.addWidget(
@@ -5071,6 +5932,26 @@ class FiniteCrystalliteBuilderDialog(
                 )
             )
 
+            type_combo = state_identity_table.cellWidget(
+                state_index,
+                2,
+            )
+
+            state_layer_type = (
+                str(
+                    type_combo.currentData()
+                    or ""
+                )
+                if type_combo is not None
+                else str(
+                    getattr(
+                        old_state,
+                        "layer_type",
+                        "",
+                    )
+                )
+            )
+
             updated_states.append(
                 StackingMarkovState.from_dict(
                     {
@@ -5087,6 +5968,7 @@ class FiniteCrystalliteBuilderDialog(
                         "h": float(
                             old_state.h
                         ),
+                        "layer_type": state_layer_type,
                     },
                     default_label=label,
                 )
@@ -5937,6 +6819,8 @@ class FiniteCrystalliteBuilderDialog(
             self.spin_state_b_dv,
             self.spin_state_b_h,
             self.btn_refine_stochastic_vectors,
+            self.combo_state_a_layer_type,
+            self.combo_state_b_layer_type,
         ):
             widget.setEnabled(
                 bool(
@@ -5965,6 +6849,11 @@ class FiniteCrystalliteBuilderDialog(
                 stacking_enabled
                 and generic_markov
             )
+        )
+
+        # Opening the DIFFaX editor switches to the transition model itself.
+        self.btn_edit_diffax.setEnabled(
+            bool(stacking_enabled)
         )
 
         maximum_preview = max(
@@ -7143,6 +8032,14 @@ class FiniteCrystalliteBuilderDialog(
         self.schedule_preview_update()
 
 
+    def _on_stacking_enabled_toggled(
+        self,
+        _checked: bool,
+    ) -> None:
+        # The particle changes completely: frame it again.
+        self._has_fitted_scene = False
+        self._on_stacking_mode_changed()
+
     def _on_stacking_mode_changed(
         self,
     ) -> None:
@@ -7709,6 +8606,7 @@ class FiniteCrystalliteBuilderDialog(
             self.chk_show_transition_vectors,
             self.chk_color_stacking_layers,
             self.btn_export_stacked_xyz,
+            self.btn_export_topas,
         )
 
         for widget in widgets:
@@ -8316,6 +9214,32 @@ class FiniteCrystalliteBuilderDialog(
             state_b_h=float(
                 self.spin_state_b_h.value()
             ),
+            state_a_layer_type=str(
+                self.combo_state_a_layer_type.currentData()
+                or ""
+            ),
+            state_b_layer_type=str(
+                self.combo_state_b_layer_type.currentData()
+                or ""
+            ),
+            layer_types=[
+                dict(
+                    definition
+                )
+                for definition in getattr(
+                    self,
+                    "_layer_types",
+                    [],
+                )
+            ],
+            layer_cell=dict(
+                getattr(
+                    self,
+                    "_layer_cell",
+                    {},
+                )
+                or {}
+            ),
             markov_states=[
                 dict(
                     state
@@ -8355,6 +9279,14 @@ class FiniteCrystalliteBuilderDialog(
                     "_generic_markov_start_state",
                     0,
                 )
+            ),
+            diffax=dict(
+                getattr(
+                    self,
+                    "_diffax",
+                    {},
+                )
+                or {}
             ),
             definition_mode=str(
                 self.combo_definition_mode.currentData()
@@ -8961,6 +9893,117 @@ class FiniteCrystalliteBuilderDialog(
                 str(exc),
             )
 
+    def _apply_display_toggles(
+        self,
+        *_args,
+    ) -> None:
+        self.preview.set_display(
+            show_atoms=self.chk_show_atoms.isChecked(),
+            show_shape_surface=self.chk_show_shape_surface.isChecked(),
+            show_shape_axes=self.chk_show_shape_axes.isChecked(),
+            shape_opacity=float(self.spin_shape_opacity.value()),
+        )
+
+    def _on_atom_style_changed(
+        self,
+        *_args,
+    ) -> None:
+        self.preview.set_atom_color_mode(
+            self.combo_atom_colors.currentData()
+        )
+        self.preview.set_atom_size_scale(
+            float(self.spin_atom_size.value())
+        )
+        # The particle is cached: only the colours / sizes are redrawn.
+        self.schedule_preview_update()
+
+    def _update_atom_legend(
+        self,
+        note: str = "",
+    ) -> None:
+        self.label_atom_legend.setText(
+            legend_html(
+                getattr(self.preview, "last_element_counts", {}) or {},
+                note=note,
+            )
+        )
+
+    def _cached_particle(
+        self,
+        kind: str,
+        shape_spec,
+        stack_spec,
+        max_atoms: int,
+        states,
+        build,
+    ):
+        """
+        Reuse the last built particle when nothing that defines it changed.
+        Display options (envelope, axes, labels, colours) never rebuild it.
+        """
+        import hashlib
+        import json
+
+        stack_values = dict(stack_spec.to_dict())
+        for display_key in ("show_transition_vectors", "color_layers", "preview_realization_index"):
+            stack_values.pop(display_key, None)
+
+        key = hashlib.sha1(
+            json.dumps(
+                [
+                    kind,
+                    id(self.structure),
+                    shape_spec.to_dict(),
+                    stack_values,
+                    int(max_atoms),
+                    None if states is None else np.asarray(states).tolist(),
+                ],
+                sort_keys=True,
+                default=str,
+            ).encode("utf-8")
+        ).hexdigest()
+
+        if key == getattr(self, "_particle_cache_key", None):
+            return self._particle_cache
+
+        particle = build()
+        self._particle_cache_key = key
+        self._particle_cache = particle
+        return particle
+
+    def _whole_cell_stack_spec(
+        self,
+    ) -> LayerStackSpec:
+        """
+        One whole-structure layer repeated by the parent c vector: the
+        ordinary crystal, clipped by the crystallite envelope.
+        """
+        from pdf_fitting.models.layer_stacking import layer_basis
+
+        matrix = np.asarray(self._parent_structure.lattice.matrix, dtype=float)
+        vector_a, vector_b, normal = layer_basis(matrix)
+        alpha, beta, gamma = np.linalg.solve(
+            np.column_stack((vector_a, vector_b, normal)),
+            matrix[2],
+        )
+
+        return LayerStackSpec(
+            enabled=True,
+            model="periodic_sequence",
+            vector_mode="incremental",
+            spacing_mode="independent",
+            nominal_spacing=float(abs(gamma)),
+            repeat_period=1.0,
+            repeat_shift_u=float(alpha),
+            repeat_shift_v=float(beta),
+            sequence=[
+                SequenceLayer(
+                    label="cell",
+                    stack_coordinate=0.0,
+                )
+            ],
+        )
+
     def update_preview(
         self,
     ) -> None:
@@ -9047,13 +10090,20 @@ class FiniteCrystalliteBuilderDialog(
                         ]
                     )
 
-                    particle = build_stochastic_stacked_particle(
-                        structure=self.structure,
-                        shape_spec=shape_spec,
-                        stack_spec=stack_spec,
-                        states=preview_states,
-                        parameters={},
-                        max_atoms=state.all_atom_preview_limit,
+                    particle = self._cached_particle(
+                        "stochastic_ab",
+                        shape_spec,
+                        stack_spec,
+                        state.all_atom_preview_limit,
+                        preview_states,
+                        lambda: build_stochastic_stacked_particle(
+                            structure=self.structure,
+                            shape_spec=shape_spec,
+                            stack_spec=stack_spec,
+                            states=preview_states,
+                            parameters={},
+                            max_atoms=state.all_atom_preview_limit,
+                        ),
                     )
 
                     stochastic_statistics = (
@@ -9097,24 +10147,38 @@ class FiniteCrystalliteBuilderDialog(
                         ]
                     )
 
-                    particle = build_stochastic_stacked_particle(
-                        structure=self.structure,
-                        shape_spec=shape_spec,
-                        stack_spec=stack_spec,
-                        states=preview_states,
-                        parameters={},
-                        max_atoms=state.all_atom_preview_limit,
+                    particle = self._cached_particle(
+                        "stochastic_markov",
+                        shape_spec,
+                        stack_spec,
+                        state.all_atom_preview_limit,
+                        preview_states,
+                        lambda: build_stochastic_stacked_particle(
+                            structure=self.structure,
+                            shape_spec=shape_spec,
+                            stack_spec=stack_spec,
+                            states=preview_states,
+                            parameters={},
+                            max_atoms=state.all_atom_preview_limit,
+                        ),
                     )
 
                 # -------------------------------------------------
                 # Deterministic periodic sequence
                 # -------------------------------------------------
                 else:
-                    particle = build_stacked_particle(
-                        structure=self.structure,
-                        shape_spec=shape_spec,
-                        stack_spec=stack_spec,
-                        max_atoms=state.all_atom_preview_limit,
+                    particle = self._cached_particle(
+                        "periodic",
+                        shape_spec,
+                        stack_spec,
+                        state.all_atom_preview_limit,
+                        None,
+                        lambda: build_stacked_particle(
+                            structure=self.structure,
+                            shape_spec=shape_spec,
+                            stack_spec=stack_spec,
+                            max_atoms=state.all_atom_preview_limit,
+                        ),
                     )
 
                 # -------------------------------------------------
@@ -9170,6 +10234,12 @@ class FiniteCrystalliteBuilderDialog(
                         self.spin_max_layer_labels.value()
                     ),
                     auto_fit=not self._has_fitted_scene,
+                )
+
+                self._update_atom_legend(
+                    "Colours by sequence row are shown."
+                    if stack_spec.color_layers
+                    else ""
                 )
 
                 # -------------------------------------------------
@@ -9287,34 +10357,24 @@ class FiniteCrystalliteBuilderDialog(
             # Stacking disabled
             # -----------------------------------------------------
             else:
-                atom_cart = np.asarray(
-                    self.structure.cart_coords,
-                    dtype=np.float32,
+                # The whole finite crystallite: the parent crystal (one
+                # whole-structure layer repeated by c) clipped by the
+                # crystallite envelope.
+                whole_spec = self._whole_cell_stack_spec()
+
+                particle = self._cached_particle(
+                    "whole_crystal",
+                    shape_spec,
+                    whole_spec,
+                    state.all_atom_preview_limit,
+                    None,
+                    lambda: build_stacked_particle(
+                        structure=self._parent_structure,
+                        shape_spec=shape_spec,
+                        stack_spec=whole_spec,
+                        max_atoms=state.all_atom_preview_limit,
+                    ),
                 )
-
-                if atom_cart.shape[0]:
-                    center = 0.5 * (
-                        np.min(
-                            atom_cart,
-                            axis=0,
-                        )
-                        + np.max(
-                            atom_cart,
-                            axis=0,
-                        )
-                    )
-
-                    atom_cart -= center[
-                        None,
-                        :
-                    ]
-
-                elements = [
-                    str(
-                        site.species
-                    )
-                    for site in self.structure.sites
-                ]
 
                 self.generated_layer_model.set_layers(
                     []
@@ -9326,8 +10386,8 @@ class FiniteCrystalliteBuilderDialog(
 
                 self.preview.set_scene(
                     lattice_matrix=lattice,
-                    atom_cart=atom_cart,
-                    atom_elements=elements,
+                    atom_cart=particle.atom_cart,
+                    atom_elements=particle.atom_elements,
                     atom_colors=None,
                     layer_origins=np.zeros(
                         (
@@ -9338,10 +10398,7 @@ class FiniteCrystalliteBuilderDialog(
                     ),
                     show_atoms=state.show_atoms,
                     show_layer_origins=False,
-                    preview_center=np.zeros(
-                        3,
-                        dtype=np.float32,
-                    ),
+                    preview_center=particle.stack_center,
                     shape_spec=shape_spec,
                     show_shape_surface=state.show_shape_surface,
                     shape_opacity=state.shape_opacity,
@@ -9360,9 +10417,18 @@ class FiniteCrystalliteBuilderDialog(
                     auto_fit=not self._has_fitted_scene,
                 )
 
+                self._update_atom_legend()
+
                 self.label_info.setText(
-                    "Periodic stacking is disabled. "
-                    "The input structure is shown without layer repetition."
+                    "Finite crystallite without stacking faults: the "
+                    "parent crystal clipped by the crystallite envelope.\n"
+                    f"Atoms drawn: {particle.atom_cart.shape[0]:,}"
+                    + (
+                        f" (limited to {state.all_atom_preview_limit:,}; "
+                        "raise 'Maximum preview atoms' to draw more)"
+                        if particle.atom_cart.shape[0] >= state.all_atom_preview_limit
+                        else ""
+                    )
                 )
 
             self._has_fitted_scene = True
@@ -9542,7 +10608,7 @@ class FiniteCrystalliteBuilderDialog(
                 ).normalized()
 
                 particle = build_stacked_particle(
-                    structure=self.structure,
+                    structure=self._parent_structure,
                     shape_spec=shape_spec,
                     stack_spec=nonstacked_spec,
                     max_atoms=None,
@@ -9616,6 +10682,82 @@ class FiniteCrystalliteBuilderDialog(
                 ),
             )
                           
+
+    def _export_topas_stacking(
+        self,
+    ) -> None:
+        """TOPAS stacking-fault input for the current stacking model."""
+        if self.structure is None:
+            return
+
+        if not self.chk_stacking_enabled.isChecked():
+            QtWidgets.QMessageBox.information(
+                self,
+                "TOPAS export",
+                "Enable periodic layer stacking first: the TOPAS input "
+                "describes the stacking model.",
+            )
+            return
+
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self,
+            "Export TOPAS stacking-fault input",
+            "stacking_model.inp",
+            "TOPAS input (*.inp);;All files (*)",
+        )
+
+        if not path:
+            return
+
+        try:
+            from pdf_fitting.models.topas_stacking_export import (
+                write_topas_stacking_input,
+            )
+
+            shape_spec = self._shape_spec_from_ui()
+            number_of_layers = max(
+                1,
+                int(
+                    round(
+                        float(
+                            getattr(
+                                shape_spec,
+                                "axis3_cells",
+                                shape_spec.height_cells,
+                            )
+                        )
+                    )
+                ),
+            )
+
+            written = write_topas_stacking_input(
+                structure=self.structure,
+                stack_spec=self._stacking_spec_from_ui(),
+                path=path,
+                number_of_layers=number_of_layers,
+            )
+
+            QtWidgets.QMessageBox.information(
+                self,
+                "TOPAS export",
+                "Written:\n"
+                + "\n".join(written)
+                + "\n\nnumber_of_stacks_per_sequence = "
+                f"{number_of_layers} (the crystallite's layer count). "
+                "Complete the xdd block (instrument, background, "
+                "wavelength, peak shape) before running TOPAS.",
+            )
+
+        except Exception as exc:
+            import traceback
+
+            traceback.print_exc()
+
+            QtWidgets.QMessageBox.warning(
+                self,
+                "TOPAS export failed",
+                str(exc),
+            )
 
     def _export_stacked_particle_xyz(
         self,

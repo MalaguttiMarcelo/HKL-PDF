@@ -45,8 +45,10 @@ $$
 L^2\langle\varepsilon^2(L)\rangle.
 $$
 
-Reduced crystallographic directions are used so that parallel orders share
-the same directional contrast factor.
+$(hkl)$ is the reciprocal-lattice vector parallel to the pair vector,
+$\mathbf{h}=\mathbf{G}\mathbf{u}$, reduced to the smallest integers. All
+orders of a direction and all chemical pairs along it share the same
+contrast factor; the $L$ dependence comes only from $L^2f^*(L/R_e)$.
 
 ## Cubic contrast factors
 
@@ -56,16 +58,19 @@ C_{hkl}=A+B
 {(h^2+k^2+l^2)^2}.
 $$
 
-Separate edge and screw values are mixed with `fe`.
+Separate edge and screw values are mixed with `fe`:
+$\bar C_{hkl}=f_EC^{\mathrm{edge}}_{hkl}+(1-f_E)C^{\mathrm{screw}}_{hkl}$.
 
 ## Non-cubic invariant expansion
 
 $$
-C_{hkl}=
+C_{hkl}=\frac{d_{hkl}^{4}}{a^{4}}
 \sum_iE_iX_i(h,k,l).
 $$
 
-The number and form of invariant terms depend on space-group symmetry.
+The $X_i$ are the fourth-order invariants of the Laue class (2 for cubic up
+to 15 for triclinic). The factor $d_{hkl}^4/a^4$ makes $C_{hkl}$ independent
+of the order of the reflection.
 
 ## PAH model
 
@@ -83,8 +88,11 @@ The variance is
 
 $$
 \sigma_{\mathrm{PAH}}^2=
-I_{hkl}
+\bar C_{hkl}
 (a_{\mathrm{PAH}}L+b_{\mathrm{PAH}}L^2).
 $$
+
+$\bar C_{hkl}$ is the same direction factor as in the Wilkens model (cubic
+coefficients or invariant expansion, mixed with `fe`).
 
 Negative trial variances are clipped to zero.

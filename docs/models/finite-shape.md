@@ -38,8 +38,10 @@ A shape-independent all-site catalogue stores:
 - pair distance;
 - pair IDs;
 - species IDs;
-- $hkl$;
-- reduced direction.
+- the reciprocal-lattice direction $(hkl)$ parallel to the pair vector
+  (see [Model equations](../equations.md#notation)).
+
+The shape axis and base directions are direct-lattice directions $[uvw]$.
 
 ## Shape mask
 

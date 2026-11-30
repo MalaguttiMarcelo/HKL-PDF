@@ -231,6 +231,44 @@ def standard_pair_color(pair: str, fallback_index: int = 0) -> str:
 
     return _COLOR_CYCLE[fallback_index % len(_COLOR_CYCLE)]
 
+
+# Distinct colours for atom pairs (colour-blind safe first), and one line
+# style per phase when several phases share a plot.
+PAIR_PALETTE = [
+    "#0072B2", "#D55E00", "#009E73", "#CC79A7", "#E69F00",
+    "#56B4E9", "#882255", "#117733", "#332288", "#7F7F7F",
+]
+PHASE_LINESTYLES = ["solid", (0, (5, 3)), (0, (1, 2)), (0, (6, 2, 1, 2))]
+
+
+def split_pair_key(key: str) -> Tuple[str, str, str]:
+    """'Bi2Te: bi-te' -> ('Bi2Te', 'Bi', 'Te'); elements in sorted order."""
+    text = str(key or "").strip()
+    phase = ""
+    if ": " in text:
+        phase, text = text.split(": ", 1)
+    if "-" in text:
+        a, b = text.split("-", 1)
+    else:
+        a, b = text, ""
+    names = []
+    for token in (a, b):
+        token = token.strip()
+        if not token:
+            continue
+        names.append(_element_from_pair_token(token) or token)
+    names.sort()
+    while len(names) < 2:
+        names.append("")
+    return phase.strip(), names[0], names[1]
+
+
+def pretty_pair(key: str, with_phase: bool = True) -> str:
+    """'Bi2Te: bi-te' -> 'Bi2Te · Bi–Te'."""
+    phase, a, b = split_pair_key(key)
+    label = f"{a}–{b}" if b else a
+    return f"{phase} · {label}" if (phase and with_phase) else label
+
 def _apply_best_stacking_candidate_to_parser(
     cfg_raw,
     best: Dict[str, Any],
@@ -295,6 +333,25 @@ def _apply_best_stacking_candidate_to_parser(
             "p_grid_enabled",
             "false",
         )
+
+    # DIFFaX / TOPAS grid: keep the selected variable values (P_alt, f_slip,
+    # ...) and stop scanning them; the matrix follows from the definition.
+    diffax_values = best.get("diffax_values") or {}
+    if diffax_values:
+        from pdf_fitting.models.diffax_stacking import DiffaxModel
+
+        model = DiffaxModel.from_any(cfg_raw.get("layer_stacking", "diffax", fallback=""))
+        if model is not None:
+            for variable in model.variables:
+                if variable.name in diffax_values:
+                    variable.value = float(diffax_values[variable.name])
+                    variable.scan = False
+            cfg_raw.set("layer_stacking", "diffax", json.dumps(model.to_dict()))
+            cfg_raw.set(
+                "layer_stacking",
+                "markov_transition_matrix",
+                json.dumps(model.compile()["markov_transition_matrix"]),
+            )
 
 
     best_spacing = best.get(
@@ -636,7 +693,7 @@ class PairDisplayDialog(QtWidgets.QDialog):
     def __init__(self, owner: "MainWindow"):
         super().__init__(owner)
         self.owner = owner
-        self.setWindowTitle("Show pair contributions")
+        self.setWindowTitle("Atom pairs — partial G(r)")
         self.resize(850, 500)
 
         layout = QtWidgets.QVBoxLayout(self)
@@ -723,7 +780,7 @@ class PairDisplayDialog(QtWidgets.QDialog):
                 pair,
                 {
                     "visible": False,
-                    "color": standard_pair_color(pair),
+                    "color": self.owner._pair_color(pair),
                     "linestyle": "--",
                     "marker": "None",
                     "linewidth": 1.2,
@@ -758,8 +815,9 @@ class PairDisplayDialog(QtWidgets.QDialog):
             chk.setCheckState(Qt.Checked if bool(st.get("visible", False)) else Qt.Unchecked)
             self.tbl.setItem(row, 0, chk)
 
-            # Pair name
-            item_pair = QtWidgets.QTableWidgetItem(pair)
+            # Pair name (the raw key is kept in UserRole)
+            item_pair = QtWidgets.QTableWidgetItem(pretty_pair(pair))
+            item_pair.setData(Qt.UserRole, pair)
             item_pair.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
             self.tbl.setItem(row, 1, item_pair)
 
@@ -768,7 +826,7 @@ class PairDisplayDialog(QtWidgets.QDialog):
 
             color = _safe_mpl_color(
                 st.get("color", ""),
-                standard_pair_color(pair, row),
+                self.owner._pair_color(pair),
             )
 
             btn_color.setProperty("color", color)
@@ -840,7 +898,7 @@ class PairDisplayDialog(QtWidgets.QDialog):
             if pair_item is None:
                 continue
 
-            pair = str(pair_item.text()).strip()
+            pair = str(pair_item.data(Qt.UserRole) or pair_item.text()).strip()
             if not pair:
                 continue
 
@@ -848,12 +906,12 @@ class PairDisplayDialog(QtWidgets.QDialog):
             visible = bool(show_item and show_item.checkState() == Qt.Checked)
 
             btn_color = self.tbl.cellWidget(row, 2)
-            color = standard_pair_color(pair, row)
+            color = owner._pair_color(pair)
 
             if btn_color is not None:
                 color = _safe_mpl_color(
                     btn_color.property("color"),
-                    standard_pair_color(pair, row),
+                    color,
                 )
 
             combo_line = self.tbl.cellWidget(row, 3)
@@ -875,6 +933,12 @@ class PairDisplayDialog(QtWidgets.QDialog):
 
         owner._pdf_pair_style = styles
         owner._apply_pdf_base_styles()
+        # Apply shows the chosen pairs (the checkbox then hides / shows them).
+        chk = getattr(owner, "chk_show_pairs", None)
+        if chk is not None:
+            chk.blockSignals(True)
+            chk.setChecked(any(st["visible"] for st in styles.values()))
+            chk.blockSignals(False)
         owner._refresh_pdf_pair_curves()
 
         # If tick markers are visible, refresh them so their colors match
@@ -903,7 +967,7 @@ class TickMarkerFilterDialog(QtWidgets.QDialog):
         super().__init__(owner)
         self.owner = owner
 
-        self.setWindowTitle("Tick marker filters")
+        self.setWindowTitle("Tick markers — settings")
         self.resize(760, 520)
 
         layout = QtWidgets.QVBoxLayout(self)
@@ -1011,19 +1075,27 @@ class TickMarkerFilterDialog(QtWidgets.QDialog):
         btns.addStretch(1)
 
         self.btn_apply = QtWidgets.QPushButton("Apply")
-        self.btn_cancel = QtWidgets.QPushButton("Cancel")
+        self.btn_ok = QtWidgets.QPushButton("OK")
+        self.btn_cancel = QtWidgets.QPushButton("Close")
+        self.btn_ok.setDefault(True)
 
         btns.addWidget(self.btn_apply)
+        btns.addWidget(self.btn_ok)
         btns.addWidget(self.btn_cancel)
 
         layout.addLayout(btns)
 
         self.btn_all.clicked.connect(self._select_all)
         self.btn_none.clicked.connect(self._select_none)
-        self.btn_apply.clicked.connect(self.accept)
+        self.btn_apply.clicked.connect(lambda: self.owner._apply_tick_settings(self))
+        self.btn_ok.clicked.connect(self._ok)
         self.btn_cancel.clicked.connect(self.reject)
 
         self._populate_pairs()
+
+    def _ok(self) -> None:
+        self.owner._apply_tick_settings(self)
+        self.accept()
 
     def _choose_color(self, row: int) -> None:
         btn = self.tbl_pairs.cellWidget(row, 3)
@@ -1081,7 +1153,8 @@ class TickMarkerFilterDialog(QtWidgets.QDialog):
             # -----------------------------------------------------
             # Pair label
             # -----------------------------------------------------
-            item_pair = QtWidgets.QTableWidgetItem(str(pair))
+            item_pair = QtWidgets.QTableWidgetItem(pretty_pair(pair))
+            item_pair.setData(Qt.UserRole, str(pair))
             item_pair.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
             self.tbl_pairs.setItem(row, 1, item_pair)
 
@@ -1103,7 +1176,7 @@ class TickMarkerFilterDialog(QtWidgets.QDialog):
 
             color = _safe_mpl_color(
                 tick_style.get("color", "") or pair_style.get("color", ""),
-                standard_pair_color(pair, row),
+                self.owner._pair_color(pair),
             )
 
             try:
@@ -1227,7 +1300,7 @@ class TickMarkerFilterDialog(QtWidgets.QDialog):
                 continue
 
             pair = str(
-                pair_item.text()
+                pair_item.data(Qt.UserRole) or pair_item.text()
             ).strip()
 
             if not pair:
@@ -1251,10 +1324,7 @@ class TickMarkerFilterDialog(QtWidgets.QDialog):
                 3,
             )
 
-            color = standard_pair_color(
-                pair,
-                row,
-            )
+            color = self.owner._pair_color(pair)
 
             if color_button is not None:
                 color = _safe_mpl_color(
@@ -3601,15 +3671,28 @@ class MainWindow(QtWidgets.QMainWindow):
 
         # Pair-contribution popup button.
         # This replaces the old small "Pairs" toolbar menu.
-        self.btn_show_pairs = QtWidgets.QPushButton("Show Pairs")
-        self.btn_show_pairs.setToolTip("Open pair-contribution display settings.")
-        self.btn_show_pairs.clicked.connect(self.open_pair_display_dialog)
+        # Each overlay: a checkbox shows / hides it, the ⚙ button next to it
+        # opens its settings (pairs, colours, styles).
+        self.chk_show_pairs = QtWidgets.QCheckBox("Atom pairs")
+        self.chk_show_pairs.setToolTip(
+            "Show / hide the partial G(r) of the atom pairs.\n"
+            "Choose the pairs, colours and line styles with ⚙."
+        )
+        self.chk_show_pairs.toggled.connect(self._on_show_pairs_toggled)
+        self.btn_pair_settings = QtWidgets.QToolButton()
+        self.btn_pair_settings.setText("⚙")
+        self.btn_pair_settings.setToolTip("Atom-pair curves: pairs, colours, styles, G_exp style…")
+        self.btn_pair_settings.clicked.connect(self.open_pair_display_dialog)
 
         self.btn_tick_markers = QtWidgets.QCheckBox("Tick markers")
         self.btn_tick_markers.setToolTip(
-            "Enable/disable PDF tick markers. "
-            "When enabled, a popup opens to choose range, pair filters, direction filters, and style."
+            "Show / hide the pair-distance tick markers.\n"
+            "Choose range, pairs, directions and colours with ⚙."
         )
+        self.btn_tick_settings = QtWidgets.QToolButton()
+        self.btn_tick_settings.setText("⚙")
+        self.btn_tick_settings.setToolTip("Tick markers: range, pairs, directions, colours…")
+        self.btn_tick_settings.clicked.connect(self.open_tick_marker_filter_dialog)
 
         self.chk_show_shape_factor = QtWidgets.QCheckBox("Show shape factor γ(r)")
         self.chk_show_shape_factor.setChecked(False)
@@ -3622,15 +3705,14 @@ class MainWindow(QtWidgets.QMainWindow):
         
 
         try:
-            # Put Show Pairs directly after the Matplotlib save button.
-            self._insert_widget_after_toolbar_action(
-                self.plot_pdf.toolbar,
-                "save",
-                self.btn_show_pairs,
-            )
-
-            # Tick marker controls in the PDF plot window.
+            # Overlay controls after the Matplotlib tools.
+            self.plot_pdf.toolbar.addSeparator()
+            self.plot_pdf.toolbar.addWidget(self.chk_show_pairs)
+            self.plot_pdf.toolbar.addWidget(self.btn_pair_settings)
+            self.plot_pdf.toolbar.addSeparator()
             self.plot_pdf.toolbar.addWidget(self.btn_tick_markers)
+            self.plot_pdf.toolbar.addWidget(self.btn_tick_settings)
+            self.plot_pdf.toolbar.addSeparator()
             self.plot_pdf.toolbar.addWidget(self.chk_show_shape_factor)
 
             self.plot_pdf.toolbar.addSeparator()
@@ -3770,26 +3852,122 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def open_tick_marker_filter_dialog(self) -> None:
         """
-        Open tick-marker filter dialog without toggling marker visibility.
+        Tick-marker settings (⚙). Apply / OK show the markers with the
+        chosen settings; the checkbox alone only shows or hides them.
         """
-        tick_data = getattr(self, "_pdf_tick_data", {}) or {}
-        pairs = tick_data.get("pairs", {}) if isinstance(tick_data, dict) else {}
-
-        if not pairs:
-            QtWidgets.QMessageBox.information(
-                self,
-                "No tick data",
-                "No tick-marker data are available yet. Use Calculate or Run first.",
-            )
+        if not self._ensure_tick_data(
+            float(getattr(self, "_tick_range_max", DEFAULT_TICK_MARKER_MAX_R))
+        ):
             return
 
+        dlg = getattr(self, "_tick_dialog", None)
+        if dlg is not None:
+            try:
+                dlg.close()
+            except Exception:
+                pass
         dlg = TickMarkerFilterDialog(self)
+        self._tick_dialog = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
 
-        if dlg.exec() == QtWidgets.QDialog.Accepted:
-            dlg.apply_to_owner()
+    def _ensure_tick_data(self, required_max: float) -> bool:
+        """Tick data up to ``required_max`` (calculated when missing)."""
+        tick_data = getattr(self, "_pdf_tick_data", {}) or {}
+        pairs = tick_data.get("pairs", {}) if isinstance(tick_data, dict) else {}
+        if pairs and self._tick_data_max_r() + 1e-9 >= float(required_max):
+            return True
+        return bool(self._calculate_tick_markers_to_r(float(required_max)))
 
-            if self.btn_tick_markers.isChecked():
-                self._refresh_pdf_tick_markers()
+    def _apply_tick_settings(self, dlg: "TickMarkerFilterDialog") -> None:
+        """Store the dialog's settings and show the markers with them."""
+        dlg.apply_to_owner()
+        if not self._ensure_tick_data(
+            float(getattr(self, "_tick_range_max", DEFAULT_TICK_MARKER_MAX_R))
+        ):
+            return
+        if not self.btn_tick_markers.isChecked():
+            self.btn_tick_markers.blockSignals(True)
+            self.btn_tick_markers.setChecked(True)
+            self.btn_tick_markers.blockSignals(False)
+        self._refresh_pdf_tick_markers()
+
+    # ------------------------------------------------------------------
+    # Pair colours, phase line styles and the plot legend
+    # ------------------------------------------------------------------
+    def _pair_color(self, key: str) -> str:
+        """Stable distinct colour of an element pair (same for ticks and curves)."""
+        _phase, a, b = split_pair_key(key)
+        cmap = getattr(self, "_pair_color_map", None)
+        if cmap is None:
+            cmap = self._pair_color_map = {}
+        norm = (a, b)
+        if norm not in cmap:
+            cmap[norm] = PAIR_PALETTE[len(cmap) % len(PAIR_PALETTE)]
+        return cmap[norm]
+
+    def _register_pair_colors(self, keys) -> None:
+        """Assign colours in sorted pair order so Bi–Bi, Bi–Te, Te–Te keep theirs."""
+        for norm in sorted({split_pair_key(k)[1:] for k in keys}):
+            self._pair_color(f"{norm[0]}-{norm[1]}")
+
+    def _phase_linestyle(self, key: str):
+        phase = split_pair_key(key)[0]
+        order = getattr(self, "_phase_style_order", None)
+        if order is None:
+            order = self._phase_style_order = []
+        if phase not in order:
+            order.append(phase)
+        return PHASE_LINESTYLES[order.index(phase) % len(PHASE_LINESTYLES)]
+
+    def _rebuild_pdf_legend(self) -> None:
+        """Curves (with labels) plus one entry per displayed tick-marker pair."""
+        from matplotlib.lines import Line2D
+
+        ax = self.plot_pdf.ax
+        try:
+            handles, labels = ax.get_legend_handles_labels()
+        except Exception:
+            return
+        for item in getattr(self, "_pdf_tick_legend", []) or []:
+            handles.append(
+                Line2D(
+                    [], [],
+                    color=item["color"],
+                    linestyle="None",
+                    marker="|",
+                    markersize=11,
+                    markeredgewidth=2.0,
+                )
+            )
+            labels.append(item["label"])
+        try:
+            if handles:
+                ax.legend(
+                    handles,
+                    labels,
+                    loc="best",
+                    fontsize=8,
+                    ncol=2 if len(handles) > 8 else 1,
+                    framealpha=0.85,
+                )
+            elif ax.get_legend() is not None:
+                ax.get_legend().remove()
+        except Exception:
+            pass
+
+    def _on_show_pairs_toggled(self, checked: bool) -> None:
+        """Show / hide the atom-pair curves (all pairs the first time)."""
+        styles = getattr(self, "_pdf_pair_style", {}) or {}
+        if checked and styles and not any(st.get("visible") for st in styles.values()):
+            for st in styles.values():
+                st["visible"] = True
+        if checked and not getattr(self, "_pdf_pair_contrib", None):
+            self.statusBar().showMessage(
+                "No pair contributions yet: they appear after Calculate or a refinement.", 6000
+            )
+        self._refresh_pdf_pair_curves()
 
     def _tick_data_max_r(self) -> float:
         tick_data = getattr(self, "_pdf_tick_data", {}) or {}
@@ -3979,6 +4157,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
             deletes = updates.pop("__delete__", {}) if isinstance(updates, dict) else {}
             del_sections = updates.pop("__delete_sections__", []) if isinstance(updates, dict) else []
+            del_prefixes = updates.pop("__delete_prefixes__", {}) if isinstance(updates, dict) else {}
 
             # IMPORTANT:
             # Remove all old lambda keys before writing current GUI lambda keys.
@@ -4012,6 +4191,13 @@ class MainWindow(QtWidgets.QMainWindow):
                             cfg_raw[sec].pop(str(k), None)
                         except Exception:
                             pass
+
+            # Keys removed by prefix (e.g. every stack_* parameter when
+            # stacking is disabled), including keys only in the original text.
+            for sec, prefixes in (del_prefixes or {}).items():
+                if sec in cfg_raw:
+                    for k in [key for key in cfg_raw[sec] if str(key).lower().startswith(tuple(prefixes))]:
+                        cfg_raw[sec].pop(k, None)
 
             # Finally remove whole sections, e.g. contrast_factors.
             for sec in del_sections or []:
@@ -4054,6 +4240,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         deletes = updates.pop("__delete__", {}) if isinstance(updates, dict) else {}
         del_sections = updates.pop("__delete_sections__", []) if isinstance(updates, dict) else []
+        del_prefixes = updates.pop("__delete_prefixes__", {}) if isinstance(updates, dict) else {}
 
         # Remove old lambda keys before writing current lambda keys.
         self._remove_existing_lambda_keys(cfg_raw)
@@ -4083,6 +4270,13 @@ class MainWindow(QtWidgets.QMainWindow):
                         cfg_raw[sec].pop(str(k), None)
                     except Exception:
                         pass
+
+        # Keys removed by prefix (e.g. every stack_* parameter when stacking
+        # is disabled), including keys present only in the original text.
+        for sec, prefixes in (del_prefixes or {}).items():
+            if sec in cfg_raw:
+                for k in [key for key in cfg_raw[sec] if str(key).lower().startswith(tuple(prefixes))]:
+                    cfg_raw[sec].pop(k, None)
 
         # Finally remove whole sections.
         for sec in del_sections or []:
@@ -6348,6 +6542,7 @@ class MainWindow(QtWidgets.QMainWindow):
                         [],
                     )
                 ],
+                "diffax_values": dict(payload.get("diffax_values") or {}),
                 "stacking_distance_grid": _float_value(
                     payload.get(
                         "stacking_distance_grid"
@@ -8881,11 +9076,17 @@ class MainWindow(QtWidgets.QMainWindow):
         if not hasattr(self, "_pdf_pair_style"):
             self._pdf_pair_style = {}
 
+        self._register_pair_colors(self._pdf_pair_contrib.keys())
+
         for pair in self._pdf_pair_contrib:
             self._pdf_pair_style.setdefault(
                 pair,
                 {
-                    "visible": False,
+                    # New pairs follow the "Atom pairs" checkbox.
+                    "visible": bool(
+                        getattr(self, "chk_show_pairs", None) is not None
+                        and self.chk_show_pairs.isChecked()
+                    ),
                     "color": "",
                     "linestyle": "--",
                     "marker": "None",
@@ -8960,11 +9161,13 @@ class MainWindow(QtWidgets.QMainWindow):
                 pass
             self._pdf_pair_sum_line = None
 
-        if not getattr(self, "_pdf_pair_contrib", None):
-            self.plot_pdf.canvas.draw_idle()
-            return
+        enabled = (
+            getattr(self, "chk_show_pairs", None) is None
+            or self.chk_show_pairs.isChecked()
+        )
 
-        if self.pdf_line_fit is None:
+        if not enabled or not getattr(self, "_pdf_pair_contrib", None) or self.pdf_line_fit is None:
+            self._rebuild_pdf_legend()
             self.plot_pdf.canvas.draw_idle()
             return
 
@@ -8982,10 +9185,7 @@ class MainWindow(QtWidgets.QMainWindow):
         ]
 
         if not selected:
-            try:
-                ax.legend(loc="best")
-            except Exception:
-                pass
+            self._rebuild_pdf_legend()
             self.plot_pdf.canvas.draw_idle()
             return
 
@@ -9004,12 +9204,12 @@ class MainWindow(QtWidgets.QMainWindow):
                 "marker": "" if marker == "None" else marker,
                 "linewidth": float(st.get("linewidth", 1.2)),
                 "alpha": float(st.get("alpha", 0.85)),
-                "label": f"{pair} contribution",
+                "label": f"{pretty_pair(pair)} partial",
             }
 
             color = _safe_mpl_color(
                 st.get("color", ""),
-                standard_pair_color(pair),
+                self._pair_color(pair),
             )
 
             kwargs["color"] = color
@@ -9047,73 +9247,32 @@ class MainWindow(QtWidgets.QMainWindow):
                 )
 
         try:
-            ax.legend(loc="best")
             ax.relim(visible_only=True)
             ax.autoscale_view(True, True, True)
         except Exception:
             pass
+        self._rebuild_pdf_legend()
 
         self.plot_pdf.canvas.draw_idle()
 
     def _on_tick_markers_toggled(self, checked: bool) -> None:
-        """
-    Single-control tick-marker workflow.
-
-    - Checked:
-        open popup
-        user chooses range/filter/style
-        calculate tick data if needed
-        draw markers
-
-    - Unchecked:
-        remove markers
-    """
+        """Show / hide the tick markers (settings live behind the ⚙ button)."""
         try:
             if not checked:
                 self._clear_pdf_tick_markers()
+                self._pdf_tick_legend = []
+                self._rebuild_pdf_legend()
                 self.plot_pdf.canvas.draw_idle()
                 return
 
-            # Ensure at least default tick data exist before opening the dialog.
-            tick_data = getattr(self, "_pdf_tick_data", {}) or {}
-            pairs = tick_data.get("pairs", {}) if isinstance(tick_data, dict) else {}
-
-            if not pairs:
-                ok = self._calculate_tick_markers_to_r(
-                    float(getattr(self, "_tick_range_max", DEFAULT_TICK_MARKER_MAX_R))
-                )
-
-                if not ok:
-                    self.btn_tick_markers.blockSignals(True)
-                    self.btn_tick_markers.setChecked(False)
-                    self.btn_tick_markers.blockSignals(False)
-                    self._clear_pdf_tick_markers()
-                    return
-
-            dlg = TickMarkerFilterDialog(self)
-
-            if dlg.exec() != QtWidgets.QDialog.Accepted:
+            if not self._ensure_tick_data(
+                float(getattr(self, "_tick_range_max", DEFAULT_TICK_MARKER_MAX_R))
+            ):
                 self.btn_tick_markers.blockSignals(True)
                 self.btn_tick_markers.setChecked(False)
                 self.btn_tick_markers.blockSignals(False)
                 self._clear_pdf_tick_markers()
                 return
-
-            dlg.apply_to_owner()
-
-            required_max = float(getattr(self, "_tick_range_max", DEFAULT_TICK_MARKER_MAX_R))
-            available_max = self._tick_data_max_r()
-
-            # If the user asks beyond currently loaded tick data, calculate more.
-            if available_max + 1e-9 < required_max:
-                ok = self._calculate_tick_markers_to_r(required_max)
-
-                if not ok:
-                    self.btn_tick_markers.blockSignals(True)
-                    self.btn_tick_markers.setChecked(False)
-                    self.btn_tick_markers.blockSignals(False)
-                    self._clear_pdf_tick_markers()
-                    return
 
             self._refresh_pdf_tick_markers()
             self.plot_pdf.canvas.draw_idle()
@@ -9252,12 +9411,12 @@ class MainWindow(QtWidgets.QMainWindow):
         """
         tick_styles = getattr(self, "_tick_pair_style", {}) or {}
         tick_style = tick_styles.get(pair, {}) or {}
+        pair_style = (getattr(self, "_pdf_pair_style", {}) or {}).get(pair, {}) or {}
 
-        fallback = standard_pair_color(pair, row)
-
+        # Same colour as the pair's partial curve unless chosen for the ticks.
         color = _safe_mpl_color(
-            tick_style.get("color", ""),
-            fallback,
+            tick_style.get("color", "") or pair_style.get("color", ""),
+            self._pair_color(pair),
         )
 
         try:
@@ -9277,6 +9436,7 @@ class MainWindow(QtWidgets.QMainWindow):
             "color": color,
             "linewidth": linewidth,
             "alpha": alpha,
+            "linestyle": self._phase_linestyle(pair),
         }
 
     def _refresh_pdf_tick_markers(self) -> None:
@@ -9290,18 +9450,24 @@ class MainWindow(QtWidgets.QMainWindow):
         - no individual Line2D per tick
         """
         self._clear_pdf_tick_markers()
+        self._pdf_tick_legend = []
 
         if getattr(self, "btn_tick_markers", None) is None:
             return
 
         if not self.btn_tick_markers.isChecked():
+            self._rebuild_pdf_legend()
             return
 
         tick_data = getattr(self, "_pdf_tick_data", {}) or {}
         pairs = tick_data.get("pairs", {}) if isinstance(tick_data, dict) else {}
 
         if not pairs:
+            self._rebuild_pdf_legend()
             return
+
+        self._register_pair_colors(pairs.keys())
+        multi_phase = len({split_pair_key(k)[0] for k in pairs}) > 1
 
         ax = self.plot_pdf.ax
 
@@ -9350,6 +9516,7 @@ class MainWindow(QtWidgets.QMainWindow):
             shells_all = list(pdata.get("shell", []))
             directions_all = list(pdata.get("direction", []))
             mults_all = list(pdata.get("multiplicity", []))
+            coord_all = list(pdata.get("coordination", []))
 
             if rr_all.size == 0:
                 continue
@@ -9397,6 +9564,10 @@ class MainWindow(QtWidgets.QMainWindow):
                 mults_all[i] if i < len(mults_all) else None
                 for i in keep_idx
             ]
+            coords = [
+                coord_all[i] if i < len(coord_all) else None
+                for i in keep_idx
+            ]
 
             if rr.size == 0:
                 continue
@@ -9416,6 +9587,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 segments,
                 colors=style["color"],
                 linewidths=style["linewidth"],
+                linestyles=style["linestyle"],
                 alpha=style["alpha"],
                 clip_on=True,
                 zorder=1.1,
@@ -9423,6 +9595,12 @@ class MainWindow(QtWidgets.QMainWindow):
 
             ax.add_collection(coll, autolim=False)
             self._pdf_tick_collections.append(coll)
+            self._pdf_tick_legend.append(
+                {
+                    "label": f"{pretty_pair(pair, with_phase=multi_phase)} distances",
+                    "color": style["color"],
+                }
+            )
 
             order = np.argsort(rr)
 
@@ -9433,8 +9611,11 @@ class MainWindow(QtWidgets.QMainWindow):
                     "shell": [shells[i] for i in order],
                     "direction": [directions[i] for i in order],
                     "multiplicity": [mults[i] for i in order],
+                    "coordination": [coords[i] for i in order],
                 }
             )
+
+        self._rebuild_pdf_legend()
 
         if not self._pdf_tick_lookup:
             self.plot_pdf.canvas.draw_idle()
@@ -9535,6 +9716,8 @@ class MainWindow(QtWidgets.QMainWindow):
         shell = rowdata["shell"][i]
         direction = rowdata["direction"][i]
         mult = rowdata["multiplicity"][i]
+        coord_list = rowdata.get("coordination") or []
+        coord = coord_list[i] if i < len(coord_list) else None
 
         y_anchor = event.ydata
 
@@ -9542,13 +9725,13 @@ class MainWindow(QtWidgets.QMainWindow):
             ymin, ymax = ax.get_ylim()
             y_anchor = 0.5 * (ymin + ymax)
 
-        txt = (
-            f"Pair: {pair}\n"
-            f"r = {rr:.5g} Å\n"
-            f"Shell: {shell}\n"
-            f"Direction: {direction}\n"
-            f"Multiplicity: {mult}"
-        )
+        _phase, el_a, el_b = split_pair_key(pair)
+        lines = [pretty_pair(pair), f"r = {rr:.4f} Å", f"Shell {shell}, direction {direction}"]
+        if coord is not None and el_b:
+            lines.append(f"{coord:.3g} {el_b} around each {el_a} (occupancy-weighted)")
+        else:
+            lines.append(f"Multiplicity: {mult}")
+        txt = "\n".join(lines)
 
         ann.xy = (rr, y_anchor)
         ann.set_text(txt)

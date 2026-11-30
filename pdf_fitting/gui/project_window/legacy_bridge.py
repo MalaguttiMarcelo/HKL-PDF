@@ -289,7 +289,7 @@ class DatasetPlotHost(LegacyHost):
             max_r = float(max_r)
             merged: Dict[str, Any] = {"pairs": {}}
             for entry in self._phases_provider():
-                cfg, params, name, color = entry["cfg"], entry["params"], entry["name"], entry["color"]
+                cfg, params, name = entry["cfg"], entry["params"], entry["name"]
                 w.statusBar().showMessage(f"Tick markers: {name} up to {max_r:.3g} Å…")
                 QtWidgets.QApplication.processEvents()
                 r_dummy = np.linspace(float(cfg.get("r_min", 0.0)), max_r, 10)
@@ -297,8 +297,8 @@ class DatasetPlotHost(LegacyHost):
                 ticks = calc.build_pdf_tick_data(params, max_r=max_r, max_ticks_per_pair=None)
                 for pair, data in (ticks.get("pairs") or {}).items():
                     key = f"{name}: {pair}"
+                    # Colour per element pair, line style per phase (set by the plot).
                     merged["pairs"][key] = data
-                    w._tick_pair_style.setdefault(key, {"color": color, "linewidth": 0.7, "alpha": 0.35})
             w._set_pdf_tick_data(merged)
             return True
         except Exception as exc:  # noqa: BLE001

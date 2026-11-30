@@ -17,12 +17,18 @@ import numpy as np
 from pdf_fitting.models.fast_unique import unique_rows as _fast_unique_rows
 from scipy.spatial import cKDTree
 
+from pdf_fitting.models.layer_stacking import (
+    build_layer_type_table as _build_layer_type_table,
+    stochastic_state_type_indices as _stochastic_state_type_indices,
+)
+
 from pdf_fitting.models.compiled_stochastic_geometry import (
     CompiledStochasticEnsembleGeometry,
     CompiledStochasticLayerDescriptor,
     EvaluatedStochasticRealizationGeometry,
     _generic_state_vectors,
     _layer_descriptors_from_states,
+    stochastic_state_vector_fold,
     _reference_layer_origins,
 )
 
@@ -708,17 +714,88 @@ def _take_stochastic_pair_rows(
         row_weight=grouped_weight,
     )
 
+_BULK_FLUSH_ROWS = 3_000_000
+
+_HASH_P1 = np.uint64(0x9E3779B97F4A7C15)
+_HASH_P2 = np.uint64(0xC2B2AE3D27D4EB4F)
+_HASH_P3 = np.uint64(0x165667B19E3779F9)
+
+
+def _mix64(h: np.ndarray) -> None:
+    """splitmix64 finaliser, in place."""
+    h ^= h >> np.uint64(30)
+    h *= np.uint64(0xBF58476D1CE4E5B9)
+    h ^= h >> np.uint64(27)
+    h *= np.uint64(0x94D049BB133111EB)
+    h ^= h >> np.uint64(31)
+
+
+def _row_hash128(columns, number_of_rows: int) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Two independent 64-bit hashes of integer rows given column by column,
+    so the full descriptor matrix is never built (it can be > 1 GB).
+    """
+    h1 = np.full(number_of_rows, 0x243F6A8885A308D3, dtype=np.uint64)
+    h2 = np.full(number_of_rows, 0x13198A2E03707344, dtype=np.uint64)
+    tmp = np.empty(number_of_rows, dtype=np.uint64)
+    with np.errstate(over="ignore"):
+        for column in columns:
+            c = np.ascontiguousarray(column, dtype=np.int64).view(np.uint64)
+            h1 ^= c
+            h1 *= _HASH_P1
+            _mix64(h1)
+            np.multiply(c, _HASH_P2, out=tmp)
+            h2 += tmp
+            h2 *= _HASH_P3
+            h2 ^= h2 >> np.uint64(29)
+        _mix64(h1)
+        _mix64(h2)
+    return h1, h2
+
+
+def _group_rows_by_hash(h1: np.ndarray, h2: np.ndarray, *, want_inverse: bool):
+    """
+    (first_index, counts, inverse or None) of equal (h1, h2) rows; groups in
+    order of first occurrence.
+    """
+    n = h1.size
+    order = np.lexsort((h2, h1))
+    s1 = h1[order]
+    s2 = h2[order]
+    new_group = np.empty(n, dtype=bool)
+    new_group[0] = True
+    np.not_equal(s1[1:], s1[:-1], out=new_group[1:])
+    new_group[1:] |= s2[1:] != s2[:-1]
+    del s1, s2
+    starts = np.flatnonzero(new_group)
+    first = np.minimum.reduceat(order, starts)
+    counts = np.diff(np.append(starts, n))
+    rank = np.argsort(first, kind="stable")
+    first = first[rank]
+    counts = counts[rank]
+    inverse = None
+    if want_inverse:
+        gid = np.cumsum(new_group, dtype=np.int64) - 1
+        position = np.empty(rank.size, dtype=np.int64)
+        position[rank] = np.arange(rank.size, dtype=np.int64)
+        inverse = np.empty(n, dtype=np.int64)
+        inverse[order] = position[gid]
+    return first.astype(np.intp, copy=False), counts.astype(np.intp, copy=False), inverse
+
+
 def _collapse_stochastic_pair_rows(
     rows: StochasticPairRows,
 ) -> StochasticPairRows:
     """
     Collapse duplicate descriptors before different realizations are joined.
 
-    This is the important memory reduction step. The original code joins all
-    raw pair rows and later calls np.unique() on the complete finite ensemble.
+    Duplicate descriptors (species pair, fractional vector, layer offsets,
+    transition coefficients) are reduced inside each realization first and
+    their row weights summed, so the statistical result is preserved.
 
-    Here, duplicate descriptors are reduced inside each realization first.
-    Their row weights are summed so the statistical result is preserved.
+    Rows are grouped by a 128-bit hash built column by column: the explicit
+    descriptor (8 bytes x (7 + number of states) per row) is not stored,
+    which matters for many-state (DIFFaX) models with millions of rows.
     """
     number_of_rows = int(
         rows.number_of_rows
@@ -737,90 +814,19 @@ def _collapse_stochastic_pair_rows(
             "transition_coefficients must be two-dimensional."
         )
 
-    descriptor = np.ascontiguousarray(
-        np.column_stack(
-            (
-                np.asarray(
-                    rows.source_alpha,
-                    dtype=np.int64,
-                ),
-                np.asarray(
-                    rows.source_beta,
-                    dtype=np.int64,
-                ),
-                np.rint(
-                    np.asarray(
-                        rows.delta_fractional,
-                        dtype=np.float64,
-                    )[
-                        :,
-                        0
-                    ]
-                    * _DESCRIPTOR_SCALE
-                ).astype(
-                    np.int64,
-                ),
-                np.rint(
-                    np.asarray(
-                        rows.delta_fractional,
-                        dtype=np.float64,
-                    )[
-                        :,
-                        1
-                    ]
-                    * _DESCRIPTOR_SCALE
-                ).astype(
-                    np.int64,
-                ),
-                np.rint(
-                    np.asarray(
-                        rows.delta_fractional,
-                        dtype=np.float64,
-                    )[
-                        :,
-                        2
-                    ]
-                    * _DESCRIPTOR_SCALE
-                ).astype(
-                    np.int64,
-                ),
-                np.rint(
-                    np.asarray(
-                        rows.delta_a,
-                        dtype=np.float64,
-                    )
-                    * _DESCRIPTOR_SCALE
-                ).astype(
-                    np.int64,
-                ),
-                np.rint(
-                    np.asarray(
-                        rows.delta_b,
-                        dtype=np.float64,
-                    )
-                    * _DESCRIPTOR_SCALE
-                ).astype(
-                    np.int64,
-                ),
-                transition_coefficients,
-            )
-        ),
-        dtype=np.int64,
-    )
+    delta_fractional = np.asarray(rows.delta_fractional, dtype=np.float64)
 
-    packed_dtype = np.dtype(
-        (
-            np.void,
-            descriptor.dtype.itemsize
-            * descriptor.shape[1],
-        )
-    )
+    def columns():
+        yield np.asarray(rows.source_alpha, dtype=np.int64)
+        yield np.asarray(rows.source_beta, dtype=np.int64)
+        for axis in range(3):
+            yield np.rint(delta_fractional[:, axis] * _DESCRIPTOR_SCALE).astype(np.int64)
+        yield np.rint(np.asarray(rows.delta_a, dtype=np.float64) * _DESCRIPTOR_SCALE).astype(np.int64)
+        yield np.rint(np.asarray(rows.delta_b, dtype=np.float64) * _DESCRIPTOR_SCALE).astype(np.int64)
+        for state in range(transition_coefficients.shape[1]):
+            yield transition_coefficients[:, state]
 
-    packed = descriptor.view(
-        packed_dtype
-    ).reshape(
-        -1
-    )
+    h1, h2 = _row_hash128(columns(), number_of_rows)
 
     row_weight = np.asarray(
         rows.row_weight,
@@ -837,45 +843,16 @@ def _collapse_stochastic_pair_rows(
         )
     )
 
+    first_index, counts, inverse = _group_rows_by_hash(
+        h1, h2, want_inverse=not weights_are_constant
+    )
+    del h1, h2
+
     if weights_are_constant:
-        (
-            _unique_packed,
-            first_index,
-            counts,
-        ) = _fast_unique_rows(
-            descriptor,
-            return_index=True,
-            return_counts=True,
-        )
-
-        grouped_weight = (
-            counts.astype(
-                np.float64,
-                copy=False,
-            )
-            * float(
-                row_weight[
-                    0
-                ]
-            )
-        )
-
+        grouped_weight = counts.astype(np.float64) * float(row_weight[0])
     else:
-        (
-            _unique_packed,
-            first_index,
-            inverse,
-        ) = _fast_unique_rows(
-            descriptor,
-            return_index=True,
-            return_inverse=True,
-        )
-
         grouped_weight = np.bincount(
-            inverse.astype(
-                np.int64,
-                copy=False,
-            ),
+            inverse,
             weights=row_weight,
             minlength=first_index.size,
         ).astype(
@@ -907,9 +884,13 @@ def _append_directed_pairs(
     realization_index: int,
     row_weight: float,
     output: Dict[str, list],
+    state_z_offsets: Optional[np.ndarray] = None,
 ) -> None:
     """
     Expand unordered pairs into directed rows and append descriptors.
+
+    state_z_offsets[s, i] is the fractional c offset of source site i in a
+    layer of state s (layer-type centering); None means no layer types.
     """
     if first.size == 0:
         return
@@ -990,6 +971,40 @@ def _append_directed_pairs(
             source_alpha
         ]
     )
+
+    if state_z_offsets is not None:
+        layer_state = np.asarray(
+            [
+                int(layer.state)
+                for layer in layer_descriptors
+            ],
+            dtype=np.int64,
+        )
+
+        state_offsets = np.asarray(
+            state_z_offsets,
+            dtype=float,
+        )
+
+        delta_fractional = np.array(
+            delta_fractional,
+            dtype=np.float64,
+            copy=True,
+        )
+
+        delta_fractional[
+            :,
+            2
+        ] -= (
+            state_offsets[
+                layer_state[layer_beta],
+                source_beta,
+            ]
+            - state_offsets[
+                layer_state[layer_alpha],
+                source_alpha,
+            ]
+        )
 
     delta_a = (
         cell_a[
@@ -1278,6 +1293,47 @@ def _new_row_collector() -> Dict[str, list]:
     }
 
 
+class _ProgressiveRowMerger:
+    """
+    Merge collapsed row blocks without holding all of them at once.
+
+    Blocks wait until they outweigh the merged rows (or ``min_pending``
+    rows), then everything is collapsed together. Peak memory stays at a
+    few times the final unique-row count; the order of first occurrence is
+    kept, so results do not depend on how the rows were split.
+    """
+
+    def __init__(self, min_pending: int = 4_000_000):
+        self.merged: Optional[StochasticPairRows] = None
+        self.pending: List[StochasticPairRows] = []
+        self.pending_rows = 0
+        self.min_pending = int(min_pending)
+
+    def add(self, rows: StochasticPairRows) -> None:
+        if rows.number_of_rows <= 0:
+            return
+        self.pending.append(rows)
+        self.pending_rows += int(rows.number_of_rows)
+        merged_rows = 0 if self.merged is None else int(self.merged.number_of_rows)
+        if self.pending_rows >= max(self.min_pending, merged_rows):
+            self._merge()
+
+    def _merge(self) -> None:
+        if not self.pending:
+            return
+        blocks = ([self.merged] if self.merged is not None else []) + self.pending
+        self.pending = []
+        self.pending_rows = 0
+        self.merged = None
+        joined = _concatenate_rows(blocks)
+        del blocks
+        self.merged = _collapse_stochastic_pair_rows(joined)
+
+    def result(self) -> StochasticPairRows:
+        self._merge()
+        return self.merged if self.merged is not None else _empty_rows()
+
+
 def _finite_pairs_for_realization(
     *,
     evaluated: EvaluatedStochasticRealizationGeometry,
@@ -1287,12 +1343,20 @@ def _finite_pairs_for_realization(
     topology_cutoff: float,
     ensemble_samples: int,
     realization_multiplicity: int = 1,
+    state_z_offsets: Optional[np.ndarray] = None,
+    collapse_chunks: bool = False,
+    chunk_pairs: int = 1_500_000,
 ) -> Tuple[
     StochasticPairRows,
     np.ndarray,
 ]:
     """
     Build directed finite-particle pair descriptors for one realization.
+
+    With collapse_chunks, the unordered pairs are processed in chunks and
+    the duplicate descriptors of each chunk are merged right away, so a
+    large cutoff (tens of millions of pairs, many Markov states) never
+    holds every directed row in memory at once.
 
     Returns:
         pair rows;
@@ -1370,42 +1434,59 @@ def _finite_pairs_for_realization(
         dtype=np.int32,
     )
 
-    collector = _new_row_collector()
-
-    _append_directed_pairs(
-        first=unordered_pairs[
-            :,
-            0,
-        ],
-        second=unordered_pairs[
-            :,
-            1,
-        ],
-        positions=positions,
-        source_index=source_index,
-        layer_descriptor_index=layer_descriptor_index,
-        cell_a=cell_a,
-        cell_b=cell_b,
-        layer_descriptors=topology.layers,
-        source_fractional=source_fractional,
-        source_species_id=source_species_id,
-        realization_index=int(
-            topology.realization_index
-        ),
-        row_weight=(
-            float(
-                realization_multiplicity
-            )
-            / float(
-                ensemble_samples
-            )
-        ),
-        output=collector,
+    row_weight_value = (
+        float(realization_multiplicity) / float(ensemble_samples)
     )
+    number_of_pairs = int(unordered_pairs.shape[0])
+    chunk_pairs = max(1, int(chunk_pairs))
 
-    pair_rows = _finalize_rows(
-        collector
-    )
+    if collapse_chunks and number_of_pairs > chunk_pairs:
+        merger = _ProgressiveRowMerger()
+        for start in range(0, number_of_pairs, chunk_pairs):
+            chunk = unordered_pairs[start:start + chunk_pairs]
+            chunk_collector = _new_row_collector()
+            _append_directed_pairs(
+                first=chunk[:, 0],
+                second=chunk[:, 1],
+                positions=positions,
+                source_index=source_index,
+                layer_descriptor_index=layer_descriptor_index,
+                cell_a=cell_a,
+                cell_b=cell_b,
+                layer_descriptors=topology.layers,
+                source_fractional=source_fractional,
+                source_species_id=source_species_id,
+                realization_index=int(topology.realization_index),
+                row_weight=row_weight_value,
+                output=chunk_collector,
+                state_z_offsets=state_z_offsets,
+            )
+            merger.add(
+                _collapse_stochastic_pair_rows(_finalize_rows(chunk_collector))
+            )
+            del chunk_collector
+        del unordered_pairs
+        pair_rows = merger.result()
+        del merger
+    else:
+        collector = _new_row_collector()
+        _append_directed_pairs(
+            first=unordered_pairs[:, 0],
+            second=unordered_pairs[:, 1],
+            positions=positions,
+            source_index=source_index,
+            layer_descriptor_index=layer_descriptor_index,
+            cell_a=cell_a,
+            cell_b=cell_b,
+            layer_descriptors=topology.layers,
+            source_fractional=source_fractional,
+            source_species_id=source_species_id,
+            realization_index=int(topology.realization_index),
+            row_weight=row_weight_value,
+            output=collector,
+            state_z_offsets=state_z_offsets,
+        )
+        pair_rows = _finalize_rows(collector)
 
     center_species_count = np.bincount(
         source_species_id[
@@ -1469,6 +1550,7 @@ def _bulk_realization_descriptors(
             state_du.size
         ),
         labels=labels,
+        state_fold=stochastic_state_vector_fold(stack_spec),
     )
 
 
@@ -1538,6 +1620,9 @@ def _bulk_pairs_for_path(
     interior_margin_layers: int,
     max_center_layers: int,
     realization_multiplicity: int = 1,
+    type_table=None,
+    state_types: Optional[np.ndarray] = None,
+    reference_c_vector: Optional[np.ndarray] = None,
 ) -> Tuple[
     StochasticPairRows,
     np.ndarray,
@@ -1649,6 +1734,78 @@ def _bulk_pairs_for_path(
         source_fractional.shape[0]
     )
 
+    # Layer types: a layer in state s holds only the sites of the type of
+    # s, shifted onto the mid-plane of that type.
+    if type_table is None or state_types is None:
+        type_table = _build_layer_type_table(
+            stack_spec,
+            source_fractional,
+        )
+
+        state_types = _stochastic_state_type_indices(
+            stack_spec,
+            type_table,
+        )
+
+    if reference_c_vector is None:
+        reference_c_vector = np.zeros(
+            3,
+            dtype=np.float64,
+        )
+
+    reference_c_vector = np.asarray(
+        reference_c_vector,
+        dtype=np.float64,
+    )
+
+    layer_type_index = np.asarray(
+        [
+            int(
+                state_types[
+                    int(layer.state)
+                ]
+            )
+            for layer in layers
+        ],
+        dtype=np.int64,
+    )
+
+    site_offsets = np.asarray(
+        type_table.site_offsets,
+        dtype=np.float64,
+    )
+
+    type_site_lists = [
+        type_table.sites(
+            type_index
+        ).astype(
+            np.int32
+        )
+        for type_index in range(
+            type_table.number_of_types
+        )
+    ]
+
+    type_source_cart = [
+        source_cart[
+            type_site_lists[type_index]
+        ]
+        - site_offsets[
+            type_index,
+            type_site_lists[type_index],
+        ][
+            :,
+            None
+        ]
+        * reference_c_vector[
+            None,
+            :
+        ]
+        for type_index in range(
+            type_table.number_of_types
+        )
+    ]
+
     a_length = max(
         float(
             np.linalg.norm(
@@ -1716,6 +1873,24 @@ def _bulk_pairs_for_path(
             layer_index
         ]
 
+        layer_type = int(
+            layer_type_index[
+                layer_index
+            ]
+        )
+
+        layer_sites = type_site_lists[
+            layer_type
+        ]
+
+        layer_cart = type_source_cart[
+            layer_type
+        ]
+
+        layer_site_count = int(
+            layer_sites.size
+        )
+
         for cell_a in translations_a:
             for cell_b in translations_b:
                 translation = (
@@ -1726,7 +1901,7 @@ def _bulk_pairs_for_path(
                 )
 
                 neighbor_positions.append(
-                    source_cart
+                    layer_cart
                     + translation[
                         None,
                         :
@@ -1738,15 +1913,12 @@ def _bulk_pairs_for_path(
                 )
 
                 neighbor_source_index.append(
-                    np.arange(
-                        source_count,
-                        dtype=np.int32,
-                    )
+                    layer_sites
                 )
 
                 neighbor_layer_index.append(
                     np.full(
-                        source_count,
+                        layer_site_count,
                         layer_index,
                         dtype=np.int32,
                     )
@@ -1754,7 +1926,7 @@ def _bulk_pairs_for_path(
 
                 neighbor_cell_a.append(
                     np.full(
-                        source_count,
+                        layer_site_count,
                         cell_a,
                         dtype=np.int32,
                     )
@@ -1762,7 +1934,7 @@ def _bulk_pairs_for_path(
 
                 neighbor_cell_b.append(
                     np.full(
-                        source_count,
+                        layer_site_count,
                         cell_b,
                         dtype=np.int32,
                     )
@@ -1824,8 +1996,20 @@ def _bulk_pairs_for_path(
             )
         ]
 
+        layer_type = int(
+            layer_type_index[
+                int(layer_index)
+            ]
+        )
+
+        layer_sites = type_site_lists[
+            layer_type
+        ]
+
         center_positions.append(
-            source_cart
+            type_source_cart[
+                layer_type
+            ]
             + origin[
                 None,
                 :
@@ -1833,15 +2017,12 @@ def _bulk_pairs_for_path(
         )
 
         center_source_index.append(
-            np.arange(
-                source_count,
-                dtype=np.int32,
-            )
+            layer_sites
         )
 
         center_layer_index.append(
             np.full(
-                source_count,
+                int(layer_sites.size),
                 int(
                     layer_index
                 ),
@@ -1924,11 +2105,26 @@ def _bulk_pairs_for_path(
         )
     )
 
+    # Large cutoffs: merge duplicate descriptors every few million rows
+    # instead of keeping every directed row of the path in memory.
+    collapsed_parts: List[StochasticPairRows] = []
+    pending_rows = 0
+    flush_rows = _BULK_FLUSH_ROWS
+
     for center_row, neighbor_rows in enumerate(
         center_to_neighbor
     ):
         if not neighbor_rows:
             continue
+
+        if pending_rows >= flush_rows:
+            collapsed_parts.append(
+                _collapse_stochastic_pair_rows(_finalize_rows(collector))
+            )
+            collector = _new_row_collector()
+            pending_rows = 0
+
+        pending_rows += len(neighbor_rows)
 
         alpha_position = center_positions[
             center_row
@@ -2039,6 +2235,21 @@ def _bulk_pairs_for_path(
             ]
             - source_fractional_wrapped[
                 alpha_source
+            ]
+        )
+
+        # Layer-type mid-plane centering (zero without layer types).
+        delta_fractional[
+            :,
+            2
+        ] -= (
+            site_offsets[
+                layer_type_index[beta_layer],
+                beta_source,
+            ]
+            - site_offsets[
+                layer_type_index[alpha_layer],
+                alpha_source,
             ]
         )
 
@@ -2160,6 +2371,13 @@ def _bulk_pairs_for_path(
     pair_rows = _finalize_rows(
         collector
     )
+
+    if collapsed_parts:
+        collapsed_parts.append(_collapse_stochastic_pair_rows(pair_rows))
+        pair_rows = _collapse_stochastic_pair_rows(
+            _concatenate_rows(collapsed_parts)
+        )
+        del collapsed_parts
 
     center_species_count = np.bincount(
         source_species_id[
@@ -2463,6 +2681,21 @@ def compile_stochastic_pair_topology(
 
     start_time = time.perf_counter()
 
+    # Layer types (identity when none are defined).
+    _type_table, _state_types = geometry.layer_types()
+
+    _state_z_offsets = np.asarray(
+        _type_table.site_offsets[
+            _state_types
+        ],
+        dtype=np.float64,
+    )
+
+    if not np.any(
+        _state_z_offsets
+    ):
+        _state_z_offsets = None
+
     species_metadata = _source_species_metadata(
         geometry
     )
@@ -2534,6 +2767,45 @@ def compile_stochastic_pair_topology(
     estimated_worker_bytes = _estimate_topology_worker_bytes(
         atom_count=maximum_finite_atom_count,
     )
+
+    # Large cutoffs: measure the pair count of one realization (cheap, no
+    # pair list) and budget the workers from it, not from the atom count.
+    if finite_path_groups and int(requested_cpu_workers) == 0:
+        try:
+            probe = geometry.evaluate_realization(
+                int(finite_path_groups[0]["representative_index"]),
+                reference_parameters,
+            )
+            probe_positions = np.asarray(probe.atom_cart, dtype=np.float64)
+            probe_tree = cKDTree(probe_positions)
+            unordered = max(
+                0,
+                (
+                    int(probe_tree.count_neighbors(probe_tree, float(topology_cutoff)))
+                    - int(probe_positions.shape[0])
+                )
+                // 2,
+            )
+            del probe_tree, probe_positions, probe
+            number_of_states = max(
+                1, len(getattr(geometry.stack_spec, "markov_states", []) or []) or 2
+            )
+            row_bytes = 120 + 4 * number_of_states
+            # pair list (int64 + int32 copies), one chunk of directed rows,
+            # and the merged unique rows (~25 % of the directed rows) twice.
+            measured = (
+                12 * unordered
+                + 2 * 1_500_000 * (row_bytes + 80)
+                + int(2 * 0.25 * 2 * unordered * (row_bytes + 40))
+            )
+            estimated_worker_bytes = max(estimated_worker_bytes, int(measured))
+            print(
+                "[STOCHASTIC CPU] measured pairs per realization="
+                f"{unordered:,} (cutoff {float(topology_cutoff):.1f} A)",
+                flush=True,
+            )
+        except Exception as exc:  # noqa: BLE001 - keep the atom-count estimate
+            print(f"[STOCHASTIC CPU] pair-count probe skipped: {exc}", flush=True)
 
     finite_cpu_workers = _resolve_stochastic_topology_workers(
         requested_cpu_workers,
@@ -2616,6 +2888,8 @@ def compile_stochastic_pair_topology(
             realization_multiplicity=(
                 realization_multiplicity
             ),
+            state_z_offsets=_state_z_offsets,
+            collapse_chunks=bool(collapse_realizations),
         )
 
         raw_row_count = int(
@@ -2665,6 +2939,31 @@ def compile_stochastic_pair_topology(
 
     finite_results = []
 
+    # With collapse, realizations are merged into one running row set as
+    # soon as they are done (in a fixed order), so memory does not grow
+    # with the ensemble size.
+    finite_merger = (
+        _ProgressiveRowMerger() if collapse_realizations else None
+    )
+    merge_order = sorted(
+        int(group["representative_index"]) for group in finite_path_groups
+    )
+    waiting_results: Dict[int, Dict[str, Any]] = {}
+    next_merge = [0]
+
+    def merge_ready(result: Dict[str, Any]) -> None:
+        if finite_merger is None:
+            return
+        waiting_results[int(result["representative_index"])] = result
+        while (
+            next_merge[0] < len(merge_order)
+            and merge_order[next_merge[0]] in waiting_results
+        ):
+            ready = waiting_results.pop(merge_order[next_merge[0]])
+            finite_merger.add(ready["pair_rows"])
+            ready["pair_rows"] = None
+            next_merge[0] += 1
+
     if (
         finite_cpu_workers <= 1
         or len(
@@ -2678,6 +2977,7 @@ def compile_stochastic_pair_topology(
                     group
                 )
             )
+            merge_ready(finite_results[-1])
 
     else:
         with ThreadPoolExecutor(
@@ -2698,6 +2998,7 @@ def compile_stochastic_pair_topology(
                 finite_results.append(
                     future.result()
                 )
+                merge_ready(finite_results[-1])
 
     finite_results.sort(
         key=lambda result: int(
@@ -2708,11 +3009,12 @@ def compile_stochastic_pair_topology(
     )
 
     for result in finite_results:
-        finite_rows_all.append(
-            result[
-                "pair_rows"
-            ]
-        )
+        if result["pair_rows"] is not None:
+            finite_rows_all.append(
+                result[
+                    "pair_rows"
+                ]
+            )
 
         finite_center_species_weight += result[
             "center_species_count"
@@ -2731,9 +3033,13 @@ def compile_stochastic_pair_topology(
             flush=True,
         )
 
-    finite_rows = _concatenate_rows(
-        finite_rows_all
-    )
+    if finite_merger is not None:
+        finite_rows = finite_merger.result()
+        del finite_merger
+    else:
+        finite_rows = _concatenate_rows(
+            finite_rows_all
+        )
 
     if finite_rows.number_of_rows <= 0:
         raise RuntimeError(
@@ -2968,6 +3274,9 @@ def compile_stochastic_pair_topology(
             realization_multiplicity=(
                 realization_multiplicity
             ),
+            type_table=_type_table,
+            state_types=_state_types,
+            reference_c_vector=reference_lattice[2],
         )
 
         raw_row_count = int(

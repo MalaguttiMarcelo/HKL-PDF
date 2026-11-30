@@ -4,6 +4,11 @@ import numpy as np
 from pdf_fitting.models.direction_utils import recip_hkl_of
 from pymatgen.core import Structure
 from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
+
+# CIFs that name a space group but list no symmetry operators.
+from pdf_fitting.cif_symmetry import install as _install_cif_symmetry
+
+_install_cif_symmetry()
 from collections import defaultdict
 import os, hashlib, json, time
 import re
@@ -261,6 +266,83 @@ def site_label(site, index: int) -> str:
         return str(label).strip()
 
     return f"site_{index + 1}"
+
+
+def split_mixed_occupancy_sites(structure, asu_sites, tol: float = 1.0e-3):
+    """
+    Undo pymatgen's merging of co-located CIF rows.
+
+    CifParser fuses CIF rows that share a position (e.g. "Bi 0.67" and
+    "Te 0.33" on one Wyckoff site) into one disordered site that carries
+    only the last row's label. The occupancy model works per label and per
+    element, so such a site would be treated as its majority element with
+    occupancy 1. Here every disordered site is split back into one
+    partially occupied single-element site per CIF row, each keeping its
+    own CIF label (stored as the "cif_label" site property).
+
+    Sites that are already single-element, and structures without
+    co-located rows, are returned unchanged.
+    """
+    from pymatgen.core import Structure
+
+    if structure is None or not asu_sites:
+        return structure
+
+    if all(len(site.species) <= 1 for site in structure.sites):
+        return structure
+
+    rows = []
+    for rec in asu_sites:
+        try:
+            frac = np.asarray(rec["frac"], dtype=np.float64)
+            rows.append(
+                (
+                    str(rec.get("label", "")).strip(),
+                    clean_element_name(str(rec.get("el", ""))),
+                    frac,
+                )
+            )
+        except Exception:  # noqa: BLE001
+            continue
+
+    by_label = {label: (el, frac) for label, el, frac in rows}
+
+    def _same_position(f0, f1):
+        d = (np.asarray(f0) - np.asarray(f1) + 0.5) % 1.0 - 0.5
+        return bool(np.all(np.abs(d) < tol))
+
+    species, coords, labels = [], [], []
+
+    for i, site in enumerate(structure.sites):
+        label = site_label(site, i)
+
+        if len(site.species) <= 1 or label not in by_label:
+            species.append(site.species)
+            coords.append(site.frac_coords)
+            labels.append(label)
+            continue
+
+        # CIF rows sharing the position of the row this site was labelled with.
+        _el0, f0 = by_label[label]
+        partners = {
+            el: lab
+            for lab, el, f in rows
+            if _same_position(f, f0)
+        }
+
+        for specie, occ in site.species.items():
+            el = clean_element_name(specie.symbol)
+            species.append({specie: float(occ)})
+            coords.append(site.frac_coords)
+            labels.append(partners.get(el, f"{label}_{el}"))
+
+    return Structure(
+        structure.lattice,
+        species,
+        coords,
+        coords_are_cartesian=False,
+        site_properties={"cif_label": labels},
+    )
 
 
 def safe_param_key(label: str) -> str:
@@ -1183,8 +1265,11 @@ class StructureHandler:
                     )
 
                     if structure_fast is not None:
-                        self.structure = (
-                            structure_fast
+                        # Co-located CIF rows (mixed Bi/Te sites, ...)
+                        # become one partial site per row and label.
+                        self.structure = split_mixed_occupancy_sites(
+                            structure_fast,
+                            _asu,
                         )
 
                     else:
@@ -1418,8 +1503,103 @@ class StructureHandler:
         for g, key in enumerate(keys):
             if any(f"beta{c}_{key}" in initial for c in ADP_COMPONENTS):
                 adp.add(g)
-        self.adp_groups = sorted(adp)
+
+        # One Biso per site: a site with its own biso_<label> parameter is an
+        # isotropic "ADP" site, β = B/4 · G* (exactly B/8π² per atom in σ²).
+        # This makes site Biso values truly per site; the isotropic path only
+        # knows element pairs. Labels sharing one position (mixed sites)
+        # share the site: their B values are occupancy-weighted.
+        self.adp_iso_members = {}
+        asu_records = self._asu_records()
+        for g, key in enumerate(keys):
+            if g in adp:
+                continue
+            element = str(self.occupancy_group_elements[g]).lower()
+            members = []
+            for rec_key, rec_frac, rec_occ in asu_records:
+                d = np.asarray(rec_frac, dtype=np.float64) - p0[g]
+                d -= np.round(d)
+                if float(np.max(np.abs(d))) < 1.0e-4:
+                    members.append((rec_key, rec_occ))
+            if not members:
+                members = [(key, 1.0)]
+            own = [
+                (member, occ)
+                for member, occ in members
+                # biso_<element> is the per-element parameter, not a site one.
+                if member != element and f"biso_{member}" in initial
+            ]
+            if own:
+                self.adp_iso_members[g] = members
+        self.adp_groups = sorted(adp | set(self.adp_iso_members))
         self._build_adp_maps()
+
+    def _asu_records(self) -> list:
+        """[(safe label key, fractional coordinates, occupancy)] of the CIF ASU."""
+        out = []
+        path = str(getattr(self, "structure_source_path", "") or "")
+        if not path.lower().endswith(".cif"):
+            return out
+        try:
+            from pdf_fitting.gui.cif_utils import read_cif_asu_sites
+
+            _structure, asu = read_cif_asu_sites(path)
+            for rec in asu or []:
+                key = safe_param_key(rec.get("label", ""))
+                frac = rec.get("frac", None)
+                if not key or frac is None:
+                    continue
+                try:
+                    occ = float(rec.get("occ", 1.0) or 1.0)
+                except (TypeError, ValueError):
+                    occ = 1.0
+                out.append((key, np.asarray(frac, dtype=np.float64).reshape(3), occ))
+        except Exception as exc:  # noqa: BLE001
+            print(f"[ADP] Could not read CIF asymmetric unit: {exc}")
+        return out
+
+    def _iso_site_biso(self, g: int, p: dict) -> "float | None":
+        """B of an isotropic per-site group (occupancy-weighted over labels)."""
+        element = str(self.occupancy_group_elements[g]).lower()
+        total = 0.0
+        weight = 0.0
+        for member, occ in self.adp_iso_members.get(g, []):
+            value = p.get(f"biso_{member}")
+            if value is None or member == element:
+                # A label of a mixed site without its own Biso: its element's.
+                member_element = next(
+                    (
+                        str(e).lower()
+                        for k, e in zip(self.occupancy_group_keys, self.occupancy_group_elements)
+                        if k == member
+                    ),
+                    element,
+                )
+                value = p.get(f"biso_{member_element}")
+            try:
+                value = float(value)
+            except (TypeError, ValueError):
+                continue
+            total += max(float(occ), 0.0) * value
+            weight += max(float(occ), 0.0)
+        return total / weight if weight > 0.0 else None
+
+    def _reciprocal_metric_from_params(self, p: dict) -> np.ndarray:
+        """G* of the current (refined) lattice."""
+        from pymatgen.core import Lattice
+
+        lat = self.structure.lattice
+        values = []
+        for name, default in (
+            ("a", lat.a), ("b", lat.b), ("c", lat.c),
+            ("alpha", lat.alpha), ("beta", lat.beta), ("gamma", lat.gamma),
+        ):
+            try:
+                values.append(float(p.get(name, default)))
+            except (TypeError, ValueError):
+                values.append(float(default))
+        m = Lattice.from_parameters(*values).matrix
+        return np.linalg.inv(m @ m.T)
 
     def adp_parameter_info(self) -> dict:
         """{key: {component: ("free" | "tied" | "fixed", terms)}} of anisotropic sites."""
@@ -1436,7 +1616,21 @@ class StructureHandler:
         p = {str(k).lower(): v for k, v in (params or {}).items()}
         info = self.adp_parameter_info()
         out = {}
+        iso_members = getattr(self, "adp_iso_members", {}) or {}
+        g_star = None
         for g in getattr(self, "adp_groups", []) or []:
+            if g in iso_members:
+                # Isotropic per-site Biso: β = B/4 · G* of the current lattice.
+                b_iso = self._iso_site_biso(g, p)
+                if b_iso is None:
+                    b_iso = 0.0
+                if g_star is None:
+                    g_star = self._reciprocal_metric_from_params(p)
+                out[g] = (b_iso / 4.0) * np.asarray(
+                    [g_star[0, 0], g_star[1, 1], g_star[2, 2], g_star[0, 1], g_star[0, 2], g_star[1, 2]],
+                    dtype=np.float64,
+                )
+                continue
             key = self.occupancy_group_keys[g]
             cons = info.get(key, {})
             val = {}

@@ -46,7 +46,18 @@ If `d <= 0`, spherical size damping is disabled.
 
 ## Distribution
 
-When `d_std > 0`, HKL-PDF uses a lognormal-averaged shape function.
+When `d_std > 0`, HKL-PDF uses the volume-weighted lognormal average
+$\langle D^3\gamma\rangle/\langle D^3\rangle$ in closed form. With
+$\sigma^2=\ln(1+s_D^2/\bar D^2)$ and $\mu=\ln\bar D-\sigma^2/2$:
+
+$$
+\bar\gamma(r)=
+\frac12\operatorname{erfc}\!\left(\frac{\ln r-\mu-3\sigma^{2}}{\sqrt2\,\sigma}\right)
+-\frac{3r}{4}e^{-\mu-\frac52\sigma^{2}}
+\operatorname{erfc}\!\left(\frac{\ln r-\mu-2\sigma^{2}}{\sqrt2\,\sigma}\right)
++\frac{r^{3}}{4}e^{-3\mu-\frac92\sigma^{2}}
+\operatorname{erfc}\!\left(\frac{\ln r-\mu}{\sqrt2\,\sigma}\right).
+$$
 
 When `d_std = 0`, the model is monodisperse.
 

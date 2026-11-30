@@ -689,9 +689,14 @@ class CudaResidentPdfBackend:
         pah_a: float = 0.0,
         pah_b: float = 0.0,
         shell_amplitude_factor: Optional[np.ndarray] = None,
+        shell_thermal: Optional[np.ndarray] = None,
     ) -> None:
         """
         Calculate directional strain, sigma and A_ij on the GPU.
+
+        shell_thermal (optional, one value per shell) replaces the element
+        Debye-Waller term c·½(B_a + B_b): it carries per-site isotropic or
+        anisotropic displacements computed on the CPU.
         """
         cp = self.cp
 
@@ -858,16 +863,27 @@ class CudaResidentPdfBackend:
                         cp.float32(0.0),
                     )
 
-            sigma_squared = (
-                cp.float32(
-                    1.0
-                    / (
-                        4.0
-                        * np.pi
-                        * np.pi
-                    )
+            if shell_thermal is not None:
+                # Per-site displacements (already include 1/4π² and ½(a+b)).
+                thermal = cp.asarray(
+                    np.ascontiguousarray(shell_thermal, dtype=np.float32),
+                    dtype=cp.float32,
                 )
-                * shell_biso
+            else:
+                thermal = (
+                    cp.float32(
+                        1.0
+                        / (
+                            4.0
+                            * np.pi
+                            * np.pi
+                        )
+                    )
+                    * shell_biso
+                )
+
+            sigma_squared = (
+                thermal
                 * d_correlation
                 + (
                     cp.float32(

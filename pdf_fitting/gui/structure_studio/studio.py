@@ -14,6 +14,11 @@ from PySide6 import QtWidgets
 
 from pymatgen.core import Structure
 
+# CIFs that name a space group but list no symmetry operators.
+from pdf_fitting.cif_symmetry import install as _install_cif_symmetry
+
+_install_cif_symmetry()
+
 from .chemistry import (
     clean_element_symbol,
     covalent_radius,
@@ -2215,6 +2220,7 @@ class StructureStudioWindow(QtWidgets.QMainWindow):
 
         actor = self.plotter.add_mesh(
             mesh,
+            reset_camera=False,
             color="#202020",
             line_width=2.5,
             render_lines_as_tubes=True,
@@ -2558,6 +2564,7 @@ class StructureStudioWindow(QtWidgets.QMainWindow):
 
         actor = self.plotter.add_mesh(
             sphere,
+            reset_camera=False,
             scalars="rgb",
             rgb=True,
             preference="cell",
@@ -2743,6 +2750,7 @@ class StructureStudioWindow(QtWidgets.QMainWindow):
 
             actor = self.plotter.add_mesh(
                 glyphs,
+                reset_camera=False,
                 color=color,
                 opacity=float(
                     opacity
@@ -2836,6 +2844,7 @@ class StructureStudioWindow(QtWidgets.QMainWindow):
         merged = meshes[0].merge(meshes[1:]) if len(meshes) > 1 else meshes[0]
         actor = self.plotter.add_mesh(
             merged,
+            reset_camera=False,
             scalars="rgb",
             rgb=True,
             smooth_shading=True,
@@ -2992,6 +3001,7 @@ class StructureStudioWindow(QtWidgets.QMainWindow):
 
             actor = self.plotter.add_mesh(
                 merged,
+                reset_camera=False,
                 color=color,
                 opacity=float(
                     opacity
@@ -3058,6 +3068,7 @@ class StructureStudioWindow(QtWidgets.QMainWindow):
                 dtype=float,
             ),
             labels,
+            reset_camera=False,
             font_size=13,
             point_size=0,
             shape=None,
@@ -3250,13 +3261,9 @@ class StructureStudioWindow(QtWidgets.QMainWindow):
             record
         )
 
+        # The camera stays where the user left it on selection.
         try:
-            self.plotter.camera.focal_point = (
-                cartesian.tolist()
-            )
-
             self.plotter.render()
-
         except Exception:
             pass
 
@@ -3331,10 +3338,8 @@ class StructureStudioWindow(QtWidgets.QMainWindow):
             self.selected_site_index
         )
 
+        # The camera stays where the user left it on selection.
         try:
-            self.plotter.camera.focal_point = (
-                cartesian.tolist()
-            )
             self.plotter.render()
         except Exception:
             pass
@@ -3398,6 +3403,7 @@ class StructureStudioWindow(QtWidgets.QMainWindow):
             actors.append(
                 self.plotter.add_mesh(
                     halo,
+                    reset_camera=False,
                     color=color,
                     opacity=0.45,
                     smooth_shading=True,
@@ -3417,6 +3423,7 @@ class StructureStudioWindow(QtWidgets.QMainWindow):
             actors.append(
                 self.plotter.add_mesh(
                     cage,
+                    reset_camera=False,
                     style="wireframe",
                     color=color,
                     opacity=0.9,
@@ -3447,6 +3454,7 @@ class StructureStudioWindow(QtWidgets.QMainWindow):
                 actors.append(
                     self.plotter.add_mesh(
                         dashes,
+                        reset_camera=False,
                         color="#7C3AED",
                         line_width=4.0,
                         render_lines_as_tubes=True,
@@ -3461,6 +3469,7 @@ class StructureStudioWindow(QtWidgets.QMainWindow):
                 self.plotter.add_point_labels(
                     np.asarray(label_points, dtype=float),
                     label_text,
+                    reset_camera=False,
                     font_size=14,
                     text_color="#4C1D95",
                     point_size=0,
@@ -3519,6 +3528,7 @@ class StructureStudioWindow(QtWidgets.QMainWindow):
 
         shell_actor = self.plotter.add_mesh(
             sphere,
+            reset_camera=False,
             color="#FFD400",
             opacity=0.25,
             smooth_shading=True,
@@ -3528,6 +3538,7 @@ class StructureStudioWindow(QtWidgets.QMainWindow):
 
         wire_actor = self.plotter.add_mesh(
             sphere,
+            reset_camera=False,
             style="wireframe",
             color="#202020",
             opacity=0.8,
@@ -3587,6 +3598,7 @@ class StructureStudioWindow(QtWidgets.QMainWindow):
 
         shell_actor = self.plotter.add_mesh(
             sphere,
+            reset_camera=False,
             color="#FFD400",
             opacity=0.25,
             smooth_shading=True,
@@ -3596,6 +3608,7 @@ class StructureStudioWindow(QtWidgets.QMainWindow):
 
         wire_actor = self.plotter.add_mesh(
             sphere,
+            reset_camera=False,
             style="wireframe",
             color="#202020",
             opacity=0.8,
@@ -4024,6 +4037,7 @@ class StructureStudioWindow(QtWidgets.QMainWindow):
 
             actor = self.plotter.add_mesh(
                 mesh,
+                reset_camera=False,
                 color=face_color,
                 opacity=opacity,
                 show_edges=True,
