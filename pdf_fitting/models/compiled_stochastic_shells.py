@@ -84,8 +84,7 @@ class CompiledStochasticShellTopology:
     shell_alpha_id: np.ndarray
     shell_beta_id: np.ndarray
 
-    shell_hkl: np.ndarray
-    shell_direction: np.ndarray
+    shell_recip_hkl: np.ndarray
 
     shell_pair_id: np.ndarray
     shell_upair_id: np.ndarray
@@ -1293,7 +1292,7 @@ def compile_stochastic_shell_topology(
         state_h=state_h,
     )
 
-    shell_hkl, shell_direction = _hkl_and_direction(
+    _, shell_recip_hkl = _hkl_and_direction(
         reference_cart,
         reference_stacking_lattice,
     )
@@ -1470,11 +1469,8 @@ def compile_stochastic_shell_topology(
         order
     ]
 
-    shell_hkl = shell_hkl[
-        order
-    ]
 
-    shell_direction = shell_direction[
+    shell_recip_hkl = shell_recip_hkl[
         order
     ]
 
@@ -1572,7 +1568,7 @@ def compile_stochastic_shell_topology(
         strain_unique_dirs,
         strain_inv_dirs,
     ) = np.unique(
-        shell_direction.astype(
+        shell_recip_hkl.astype(
             np.int32,
             copy=False,
         ),
@@ -1609,8 +1605,7 @@ def compile_stochastic_shell_topology(
         shell_gamma=shell_gamma,
         shell_alpha_id=shell_alpha_id,
         shell_beta_id=shell_beta_id,
-        shell_hkl=shell_hkl,
-        shell_direction=shell_direction,
+        shell_recip_hkl=shell_recip_hkl,
         shell_pair_id=shell_pair_id,
         shell_upair_id=shell_upair_id,
         shell_k_rank=shell_k_rank,
@@ -1892,8 +1887,7 @@ def initial_stochastic_shell_table(
         "shell_pair_id": topology.shell_pair_id,
         "shell_alpha_id": topology.shell_alpha_id,
         "shell_beta_id": topology.shell_beta_id,
-        "shell_hkl": topology.shell_hkl,
-        "shell_direction": topology.shell_direction,
+        "shell_recip_hkl": topology.shell_recip_hkl,
         "shell_k_rank": topology.shell_k_rank,
         "shell_upair_id": topology.shell_upair_id,
         "shell_k_within_upair": topology.shell_k_within_upair,

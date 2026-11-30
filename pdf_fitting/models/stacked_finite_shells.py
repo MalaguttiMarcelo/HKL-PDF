@@ -1338,7 +1338,7 @@ def _assemble_shell_table(
         np.int64,
     )
 
-    shell_direction = np.column_stack(
+    shell_recip_hkl = np.column_stack(
         (
             retained_keys[
                 "dh"
@@ -1367,11 +1367,6 @@ def _assemble_shell_table(
         np.float32,
     )
 
-    shell_hkl = finite_hkl[
-        representative_finite_rows
-    ].astype(
-        np.int16,
-    )
 
     shell_mult_eff = np.zeros(
         retained_indices.size,
@@ -1678,11 +1673,8 @@ def _assemble_shell_table(
         order
     ]
 
-    shell_hkl = shell_hkl[
-        order
-    ]
 
-    shell_direction = shell_direction[
+    shell_recip_hkl = shell_recip_hkl[
         order
     ]
 
@@ -1768,7 +1760,7 @@ def _assemble_shell_table(
             strain_unique_dirs,
             strain_inv_dirs,
         ) = np.unique(
-            shell_direction.astype(
+            shell_recip_hkl.astype(
                 np.int32,
                 copy=False,
             ),
@@ -1817,8 +1809,7 @@ def _assemble_shell_table(
         "shell_pair_id": shell_pair_id,
         "shell_alpha_id": shell_alpha_id,
         "shell_beta_id": shell_beta_id,
-        "shell_hkl": shell_hkl,
-        "shell_direction": shell_direction,
+        "shell_recip_hkl": shell_recip_hkl,
         "shell_k_rank": shell_k_rank,
         "shell_upair_id": shell_upair_id,
         "shell_k_within_upair": shell_k_within_upair,
@@ -1921,8 +1912,7 @@ def validate_stacked_shell_table(
         "shell_pair_id",
         "shell_alpha_id",
         "shell_beta_id",
-        "shell_hkl",
-        "shell_direction",
+        "shell_recip_hkl",
         "shell_k_rank",
         "shell_upair_id",
         "shell_k_within_upair",
@@ -1960,8 +1950,7 @@ def validate_stacked_shell_table(
         "shell_pair_id",
         "shell_alpha_id",
         "shell_beta_id",
-        "shell_hkl",
-        "shell_direction",
+        "shell_recip_hkl",
         "shell_k_rank",
         "shell_upair_id",
         "shell_k_within_upair",

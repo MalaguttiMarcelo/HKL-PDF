@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import Any, Dict, Mapping, Optional, Tuple
+from pdf_fitting.models.direction_utils import recip_hkl_of
 
 import hashlib
 import json
@@ -513,12 +514,8 @@ def _save_dynamic_stacked_topology_disk_cache(
                     compiled_pairs.bulk_species_counts,
                     dtype=np.int64,
                 ),
-                shell_hkl=np.asarray(
-                    compiled_pairs.shell_hkl,
-                    dtype=np.int16,
-                ),
-                shell_direction=np.asarray(
-                    compiled_pairs.shell_direction,
+                shell_recip_hkl=np.asarray(
+                    compiled_pairs.shell_recip_hkl,
                     dtype=np.int16,
                 ),
                 reference_distance=np.asarray(
@@ -886,16 +883,8 @@ def _load_dynamic_stacked_topology_disk_cache(
                     [],
                 )
             ),
-            shell_hkl=np.asarray(
-                arrays[
-                    "shell_hkl"
-                ],
-                dtype=np.int16,
-            ),
-            shell_direction=np.asarray(
-                arrays[
-                    "shell_direction"
-                ],
+            shell_recip_hkl=np.asarray(
+                recip_hkl_of(arrays),
                 dtype=np.int16,
             ),
             reference_distance=np.asarray(
@@ -1318,15 +1307,9 @@ def _initial_shell_table(
         shell_order
     ]
 
-    shell_hkl = np.asarray(
-        topology.shell_hkl,
-        dtype=np.int16,
-    )[
-        shell_order
-    ]
 
-    shell_direction = np.asarray(
-        topology.shell_direction,
+    shell_recip_hkl = np.asarray(
+        topology.shell_recip_hkl,
         dtype=np.int16,
     )[
         shell_order
@@ -1431,7 +1414,7 @@ def _initial_shell_table(
             strain_unique_dirs,
             strain_inv_dirs,
         ) = np.unique(
-            shell_direction.astype(
+            shell_recip_hkl.astype(
                 np.int32,
                 copy=False,
             ),
@@ -1514,8 +1497,7 @@ def _initial_shell_table(
         "shell_pair_id": shell_pair_id,
         "shell_alpha_id": shell_alpha_id,
         "shell_beta_id": shell_beta_id,
-        "shell_hkl": shell_hkl,
-        "shell_direction": shell_direction,
+        "shell_recip_hkl": shell_recip_hkl,
         "shell_k_rank": shell_k_rank,
         "shell_upair_id": shell_upair_id,
         "shell_k_within_upair": (
@@ -2145,12 +2127,8 @@ class DynamicStackedPdfModel:
                     self.compiled_pairs.shell_beta_id,
                     dtype=np.int16,
                 ),
-                shell_hkl=np.asarray(
-                    self.compiled_pairs.shell_hkl,
-                    dtype=np.int16,
-                ),
-                shell_direction=np.asarray(
-                    self.compiled_pairs.shell_direction,
+                shell_recip_hkl=np.asarray(
+                    self.compiled_pairs.shell_recip_hkl,
                     dtype=np.int16,
                 ),
                 unique_species=list(

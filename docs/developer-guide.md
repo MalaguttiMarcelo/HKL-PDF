@@ -64,12 +64,16 @@ shell_mult_eff
 shell_pair_id
 shell_alpha_id
 shell_beta_id
-shell_hkl
-shell_direction
+shell_recip_hkl
 shell_upair_id
 shell_k_within_upair
 pair_offsets
 ```
+
+`shell_recip_hkl` is the reciprocal-lattice direction $(hkl)$ parallel to the
+pair vector ($\mathbf{h}=\mathbf{G}\mathbf{u}$, reduced to integers). It
+selects the contrast factor. Caches written by version 0.2 store it as
+`shell_direction` and are still read.
 
 Shell arrays are sorted by ordered pair ID for fast Numba accumulation.
 

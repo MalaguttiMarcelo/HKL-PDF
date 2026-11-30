@@ -140,3 +140,16 @@ def reciprocal_directions(cartesian, lattice_matrix, *, tol_deg: float = TOL_DEG
     for i, (x, y, z) in enumerate(h):
         out[i] = _best_direction_py(x, y, z, int(max_index), tol_cos)
     return out
+
+
+def recip_hkl_of(table):
+    """
+    The (hkl) array of a shell table (dict or .npz): the reciprocal-lattice
+    direction parallel to each pair vector.
+
+    Stored as ``shell_recip_hkl``. Caches written by HKL-PDF 0.2 call it
+    ``shell_direction``; they are still read.
+    """
+    if "shell_recip_hkl" in table:
+        return table["shell_recip_hkl"]
+    return table["shell_direction"]

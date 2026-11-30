@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 
 import numpy as np
+from pdf_fitting.models.direction_utils import recip_hkl_of
 from pymatgen.core import Structure
 from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 from collections import defaultdict
@@ -1799,8 +1800,7 @@ class StructureHandler:
                     "shell_pair_id": npz["shell_pair_id"],
                     "shell_alpha_id": npz["shell_alpha_id"],
                     "shell_beta_id": npz["shell_beta_id"],
-                    "shell_hkl": npz["shell_hkl"],
-                    "shell_direction": npz["shell_direction"],
+                    "shell_recip_hkl": recip_hkl_of(npz),
                     "shell_k_rank": npz["shell_k_rank"],
                     "shell_upair_id": npz["shell_upair_id"],
                     "shell_k_within_upair": npz["shell_k_within_upair"],
@@ -1865,8 +1865,7 @@ class StructureHandler:
             shell_pair_id=shell_table["shell_pair_id"],
             shell_alpha_id=shell_table["shell_alpha_id"],
             shell_beta_id=shell_table["shell_beta_id"],
-            shell_hkl=shell_table["shell_hkl"],
-            shell_direction=shell_table["shell_direction"],
+            shell_recip_hkl=recip_hkl_of(shell_table),
             shell_k_rank=shell_table["shell_k_rank"],
             shell_upair_id=shell_table["shell_upair_id"],
             shell_k_within_upair=shell_table["shell_k_within_upair"],
@@ -2625,8 +2624,7 @@ class StructureHandler:
                 "shell_pair_id": np.zeros((0,), dtype=np.int32),
                 "shell_alpha_id": np.zeros((0,), dtype=np.int16),
                 "shell_beta_id": np.zeros((0,), dtype=np.int16),
-                "shell_hkl": np.zeros((0, 3), dtype=np.int16),
-                "shell_direction": np.zeros((0, 3), dtype=np.int16),
+                "shell_recip_hkl": np.zeros((0, 3), dtype=np.int16),
                 "shell_k_rank": np.zeros((0,), dtype=np.int32),
                 "shell_upair_id": np.zeros((0,), dtype=np.int32),
                 "shell_k_within_upair": np.zeros((0,), dtype=np.int32),
@@ -2930,7 +2928,6 @@ class StructureHandler:
                 copy=False,
             )
 
-        shell_hkl = hkl[rep].astype(np.int16, copy=False)
         shell_dir = np.stack(
             [dh[rep], dk[rep], dl[rep]],
             axis=1,
@@ -3113,7 +3110,6 @@ class StructureHandler:
         shell_pair_id = shell_pair_id[order]
         shell_alpha_id = shell_alpha_id[order]
         shell_beta_id = shell_beta_id[order]
-        shell_hkl = shell_hkl[order]
         shell_dir = shell_dir[order]
         shell_k_rank = shell_k_rank[order]
         shell_upair_id = shell_upair_id[order]
@@ -3204,8 +3200,7 @@ class StructureHandler:
             "shell_pair_id": shell_pair_id,
             "shell_alpha_id": shell_alpha_id,
             "shell_beta_id": shell_beta_id,
-            "shell_hkl": shell_hkl,
-            "shell_direction": shell_dir,
+            "shell_recip_hkl": shell_dir,
             "shell_k_rank": shell_k_rank,
             "shell_upair_id": shell_upair_id,
             "shell_k_within_upair": shell_k_within_upair,
@@ -3226,7 +3221,7 @@ class StructureHandler:
         # Cache unique strain directions and inverse map.
         # This avoids expensive np.unique(axis=0) after loading cache.
         try:
-            dirs_i32 = shell_table["shell_direction"].astype(np.int32, copy=False)
+            dirs_i32 = recip_hkl_of(shell_table).astype(np.int32, copy=False)
             if (
                 getattr(
                     self,
@@ -3371,8 +3366,7 @@ class StructureHandler:
                     "distance": float(idx),
                     "pair_type": f"{a_sp}-{b_sp}",
                     "coordination": int(st["shell_mult"][idx]),
-                    "hkl": [int(x) for x in st["shell_hkl"][idx]],
-                    "direction": [int(x) for x in st["shell_direction"][idx]],
+                    "direction": [int(x) for x in recip_hkl_of(st)[idx]],
                 }
             )
         return shells

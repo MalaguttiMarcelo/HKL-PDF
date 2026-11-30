@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 
 import numpy as np
+from pdf_fitting.models.direction_utils import recip_hkl_of
 import hashlib
 import json
 
@@ -840,7 +841,6 @@ class PDFCalculator:
         beta_id = np.zeros(n, dtype=np.int16)
         upair_id = np.zeros(n, dtype=np.int32)
         k_within_upair = np.zeros(n, dtype=np.int32)
-        hkl = np.zeros((n, 3), dtype=np.int16)
         direction = np.zeros((n, 3), dtype=np.int16)
         k_rank = np.arange(n, dtype=np.int32)  # distance rank from cached ordering
 
@@ -857,9 +857,7 @@ class PDFCalculator:
             aa, bb = sorted((a_sp, b_sp))
             upair_id[i] = int(upair_index[(aa, bb)])
 
-            hkli = sh.get("hkl", (0, 0, 0))
-            diri = sh.get("direction", hkli)
-            hkl[i, :] = np.asarray(hkli, dtype=np.int16)
+            diri = sh.get("direction", sh.get("hkl", (0, 0, 0)))
             direction[i, :] = np.asarray(diri, dtype=np.int16)
 
         # Rank shells by UNIQUE DISTANCE within each unordered pair.
@@ -893,8 +891,7 @@ class PDFCalculator:
         self._shell_pair_id = pair_id[order]
         self._shell_alpha_id = alpha_id[order]
         self._shell_beta_id = beta_id[order]
-        self._shell_hkl = hkl[order]
-        self._shell_direction = direction[order]
+        self._shell_recip_hkl = direction[order]
         self._shell_k_rank = k_rank[order]
         self._shell_upair_id = upair_id[order]
         self._shell_k_within_upair = k_within_upair[order]
@@ -1100,8 +1097,7 @@ class PDFCalculator:
             "shell_pair_id",
             "shell_alpha_id",
             "shell_beta_id",
-            "shell_hkl",
-            "shell_direction",
+            "shell_recip_hkl",
             "shell_k_rank",
             "shell_upair_id",
             "shell_k_within_upair",
@@ -1112,6 +1108,9 @@ class PDFCalculator:
             "pair_list",
             "upair_list",
         )
+        if "shell_recip_hkl" not in shell_table and "shell_direction" in shell_table:
+            # shell table written by HKL-PDF 0.2
+            shell_table = {**shell_table, "shell_recip_hkl": shell_table["shell_direction"]}
         for k in required:
             if k not in shell_table:
                 raise KeyError(f"shell_table missing key: {k}")
@@ -1158,8 +1157,7 @@ class PDFCalculator:
         self._shell_pair_id = np.asarray(shell_table["shell_pair_id"], dtype=np.int32)
         self._shell_alpha_id = np.asarray(shell_table["shell_alpha_id"], dtype=np.int16)
         self._shell_beta_id = np.asarray(shell_table["shell_beta_id"], dtype=np.int16)
-        self._shell_hkl = np.asarray(shell_table["shell_hkl"], dtype=np.int16)
-        self._shell_direction = np.asarray(shell_table["shell_direction"], dtype=np.int16)
+        self._shell_recip_hkl = np.asarray(recip_hkl_of(shell_table), dtype=np.int16)
         self._shell_k_rank = np.asarray(shell_table["shell_k_rank"], dtype=np.int32)
         self._shell_upair_id = np.asarray(shell_table["shell_upair_id"], dtype=np.int32)
         self._shell_k_within_upair = np.asarray(shell_table["shell_k_within_upair"], dtype=np.int32)
@@ -3525,7 +3523,7 @@ class PDFCalculator:
 
 
         # HKL for Wilkens only
-        hkl = tuple(shell.get("hkl", (0, 0, 0))) if wilkens_active else (0, 0, 0)
+        hkl = tuple(shell.get("direction", shell.get("hkl", (0, 0, 0)))) if wilkens_active else (0, 0, 0)
 
         # Wilkens microstrain (legacy single-shell path; kept only for compatibility/debug)
         strain_L2 = 0.0
@@ -3600,12 +3598,12 @@ class PDFCalculator:
 
                 print(
                     f"[PDF] Loaded cached {len(self._strain_unique_dirs)} unique "
-                    f"strain direction(s) for {len(self._shell_direction)} shell rows."
+                    f"strain direction(s) for {len(self._shell_recip_hkl)} shell rows."
                 )
                 return
 
             # Fallback: compute once.
-            dirs_i32 = self._shell_direction.astype(np.int32, copy=False)
+            dirs_i32 = self._shell_recip_hkl.astype(np.int32, copy=False)
 
             self._strain_unique_dirs, self._strain_inv_dirs = np.unique(
                 dirs_i32,
@@ -3618,7 +3616,7 @@ class PDFCalculator:
 
             print(
                 f"[PDF] Precomputed {len(self._strain_unique_dirs)} unique "
-                f"strain direction(s) for {len(self._shell_direction)} shell rows."
+                f"strain direction(s) for {len(self._shell_recip_hkl)} shell rows."
             )
 
         except Exception as e:
@@ -4579,8 +4577,8 @@ class PDFCalculator:
         # ---------------------------------------------------------
         # Direction-resolved finite/cylinder/disk data
         # ---------------------------------------------------------
-        shell_direction = np.asarray(
-            self._shell_direction,
+        shell_recip_hkl = np.asarray(
+            self._shell_recip_hkl,
             dtype=np.int32,
         )
 
@@ -4672,7 +4670,7 @@ class PDFCalculator:
         )[0]:
             direction = tuple(
                 int(value)
-                for value in shell_direction[
+                for value in shell_recip_hkl[
                     row_index
                 ]
             )
@@ -5183,7 +5181,7 @@ class PDFCalculator:
 
             shell_frac = getattr(self, "_shell_frac", None)
             shell_pair_id = getattr(self, "_shell_pair_id", None)
-            shell_dir = getattr(self, "_shell_direction", None)
+            shell_dir = getattr(self, "_shell_recip_hkl", None)
             shell_mult = getattr(self, "_shell_mult", None)
             shell_k = getattr(self, "_shell_k_within_upair", None)
             pair_list = getattr(self, "_pair_list", None)
@@ -5600,7 +5598,7 @@ class PDFCalculator:
             # Lower symmetry: only opposite directions equivalent
             return (h, k, l)
 
-        dirs = self._shell_direction.astype(np.int32, copy=False)
+        dirs = self._shell_recip_hkl.astype(np.int32, copy=False)
 
         family_to_L = defaultdict(set)
 
@@ -6518,7 +6516,7 @@ class PDFCalculator:
             # --- Wilkens microstrain term (vectorized by unique crystallographic direction) ---
         #
         # Important:
-        # Use the reduced crystallographic direction self._shell_direction, not self._shell_hkl.
+        # Use self._shell_recip_hkl: the reciprocal-lattice (hkl) parallel to the pair vector.
         #
         # Reason:
         # For a Warren/microstrain direction [hkl], all shells along that direction should use
@@ -6677,7 +6675,7 @@ class PDFCalculator:
                     uniq_dirs is None
                     or inv_dirs is None
                 ):
-                    dirs_i32 = self._shell_direction.astype(
+                    dirs_i32 = self._shell_recip_hkl.astype(
                         np.int32,
                         copy=False,
                     )
@@ -7583,7 +7581,7 @@ class PDFCalculator:
 
             pref = float(rho) * (float(bmag) ** 2) / (4.0 * np.pi)
 
-            dirs = self._shell_direction.astype(np.int32)
+            dirs = self._shell_recip_hkl.astype(np.int32)
             L_all = np.asarray(r_ij, dtype=float)
 
             # Collect unique distances for each canonical direction family.

@@ -475,7 +475,7 @@ class FreePeakFitter:
         frac = np.asarray(calc._shell_frac, dtype=float)
         mult = np.asarray(calc._shell_mult, dtype=float)
         lam_pairs = list(calc._upair_list)
-        shell_dir = getattr(calc, "_shell_direction", None)
+        shell_dir = getattr(calc, "_shell_recip_hkl", None)
 
         sel = np.flatnonzero((r_ij >= self.r_lo - 1e-6) & (r_ij <= self.r_hi))
         if sel.size == 0:

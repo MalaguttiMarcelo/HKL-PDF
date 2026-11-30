@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from pdf_fitting.models.direction_utils import recip_hkl_of
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
@@ -123,8 +124,7 @@ def _load_finite_shell_cache(
             "shell_pair_id": z["shell_pair_id"],
             "shell_alpha_id": z["shell_alpha_id"],
             "shell_beta_id": z["shell_beta_id"],
-            "shell_hkl": z["shell_hkl"],
-            "shell_direction": z["shell_direction"],
+            "shell_recip_hkl": recip_hkl_of(z),
             "shell_k_rank": z["shell_k_rank"],
             "shell_upair_id": z["shell_upair_id"],
             "shell_k_within_upair": z["shell_k_within_upair"],
@@ -180,8 +180,7 @@ def _save_finite_shell_cache(
         shell_pair_id=shell_table["shell_pair_id"],
         shell_alpha_id=shell_table["shell_alpha_id"],
         shell_beta_id=shell_table["shell_beta_id"],
-        shell_hkl=shell_table["shell_hkl"],
-        shell_direction=shell_table["shell_direction"],
+        shell_recip_hkl=recip_hkl_of(shell_table),
         shell_k_rank=shell_table["shell_k_rank"],
         shell_upair_id=shell_table["shell_upair_id"],
         shell_k_within_upair=shell_table[

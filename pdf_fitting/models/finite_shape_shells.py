@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from pdf_fitting.models.direction_utils import recip_hkl_of
 import re
 import json
 import time
@@ -1366,8 +1367,7 @@ def build_shell_table_from_finite_counts(
     shell_upair_id = upair_id_v[first_idx].astype(np.int32, copy=False)
     shell_alpha_id = alpha_id_v[first_idx].astype(np.int16, copy=False)
     shell_beta_id = beta_id_v[first_idx].astype(np.int16, copy=False)
-    shell_hkl = hkl_v[first_idx].astype(np.int16, copy=False)
-    shell_direction = direction_v[first_idx].astype(np.int16, copy=False)
+    shell_recip_hkl = direction_v[first_idx].astype(np.int16, copy=False)
     dist_keys_group = dist_i_v[first_idx].astype(np.int64, copy=False)
 
     finite_mult_raw_i64 = np.bincount(
@@ -1496,8 +1496,7 @@ def build_shell_table_from_finite_counts(
     shell_pair_id = shell_pair_id[order]
     shell_alpha_id = shell_alpha_id[order]
     shell_beta_id = shell_beta_id[order]
-    shell_hkl = shell_hkl[order]
-    shell_direction = shell_direction[order]
+    shell_recip_hkl = shell_recip_hkl[order]
     shell_k_rank = shell_k_rank[order]
     shell_upair_id = shell_upair_id[order]
     shell_k_within_upair = shell_k_within_upair[order]
@@ -1516,7 +1515,7 @@ def build_shell_table_from_finite_counts(
     pair_beta_id = np.asarray(catalog["pair_beta_id"], dtype=np.int16)
 
     try:
-        dirs_i32 = shell_direction.astype(np.int32, copy=False)
+        dirs_i32 = shell_recip_hkl.astype(np.int32, copy=False)
 
         strain_unique_dirs, strain_inv_dirs = np.unique(
             dirs_i32,
@@ -1548,8 +1547,7 @@ def build_shell_table_from_finite_counts(
         "shell_pair_id": shell_pair_id,
         "shell_alpha_id": shell_alpha_id,
         "shell_beta_id": shell_beta_id,
-        "shell_hkl": shell_hkl,
-        "shell_direction": shell_direction,
+        "shell_recip_hkl": shell_recip_hkl,
         "shell_k_rank": shell_k_rank,
         "shell_upair_id": shell_upair_id,
         "shell_k_within_upair": shell_k_within_upair,
@@ -1667,13 +1665,9 @@ def export_gamma_functions_by_direction(
         dtype=np.int32,
     )
 
-    shell_hkl = np.asarray(
-        shell_table["shell_hkl"],
-        dtype=np.int32,
-    )
 
-    shell_direction = np.asarray(
-        shell_table["shell_direction"],
+    shell_recip_hkl = np.asarray(
+        recip_hkl_of(shell_table),
         dtype=np.int32,
     )
 
@@ -1709,8 +1703,8 @@ def export_gamma_functions_by_direction(
     # -------------------------------------------------------------------------
     direction_to_indices = defaultdict(list)
 
-    for i in range(shell_direction.shape[0]):
-        dh, dk, dl = [int(x) for x in shell_direction[i]]
+    for i in range(shell_recip_hkl.shape[0]):
+        dh, dk, dl = [int(x) for x in shell_recip_hkl[i]]
         direction_to_indices[(dh, dk, dl)].append(i)
 
     # -------------------------------------------------------------------------
@@ -1830,9 +1824,9 @@ def export_gamma_functions_by_direction(
                     key=lambda i: (
                         _pair_label(int(shell_pair_id[i])),
                         float(r_ij[i]),
-                        int(shell_hkl[i, 0]),
-                        int(shell_hkl[i, 1]),
-                        int(shell_hkl[i, 2]),
+                        int(shell_recip_hkl[i, 0]),
+                        int(shell_recip_hkl[i, 1]),
+                        int(shell_recip_hkl[i, 2]),
                     ),
                 )
 
@@ -1844,9 +1838,6 @@ def export_gamma_functions_by_direction(
                             "pair",
                             "direction",
                             "r_A",
-                            "h",
-                            "k",
-                            "l",
                             "dir_h",
                             "dir_k",
                             "dir_l",
@@ -1862,17 +1853,13 @@ def export_gamma_functions_by_direction(
                         pid = int(shell_pair_id[i])
                         pair = _pair_label(pid)
 
-                        h, k, l = [int(x) for x in shell_hkl[i]]
-                        ddh, ddk, ddl = [int(x) for x in shell_direction[i]]
+                        ddh, ddk, ddl = [int(x) for x in shell_recip_hkl[i]]
 
                         writer.writerow(
                             [
                                 pair,
                                 direction_txt,
                                 f"{float(r_ij[i]):.10g}",
-                                h,
-                                k,
-                                l,
                                 ddh,
                                 ddk,
                                 ddl,
@@ -1950,8 +1937,7 @@ def export_coordination_per_direction_csv(
     )
 
     shell_pair_id = np.asarray(shell_table["shell_pair_id"], dtype=np.int32)
-    shell_hkl = np.asarray(shell_table["shell_hkl"], dtype=np.int32)
-    shell_direction = np.asarray(shell_table["shell_direction"], dtype=np.int32)
+    shell_recip_hkl = np.asarray(recip_hkl_of(shell_table), dtype=np.int32)
 
     pair_list = list(shell_table["pair_list"])
 
@@ -1967,9 +1953,6 @@ def export_coordination_per_direction_csv(
             [
                 "pair",
                 "r_A",
-                "h",
-                "k",
-                "l",
                 "dir_h",
                 "dir_k",
                 "dir_l",
@@ -1989,16 +1972,12 @@ def export_coordination_per_direction_csv(
             else:
                 pair = f"pair_{pid}"
 
-            h, k, l = [int(x) for x in shell_hkl[i]]
-            dh, dk, dl = [int(x) for x in shell_direction[i]]
+            dh, dk, dl = [int(x) for x in shell_recip_hkl[i]]
 
             writer.writerow(
                 [
                     pair,
                     f"{float(r_ij[i]):.10g}",
-                    h,
-                    k,
-                    l,
                     dh,
                     dk,
                     dl,
@@ -2064,8 +2043,7 @@ def get_or_build_finite_shell_table(
                 "shell_pair_id": z["shell_pair_id"],
                 "shell_alpha_id": z["shell_alpha_id"],
                 "shell_beta_id": z["shell_beta_id"],
-                "shell_hkl": z["shell_hkl"],
-                "shell_direction": z["shell_direction"],
+                "shell_recip_hkl": recip_hkl_of(z),
                 "shell_k_rank": z["shell_k_rank"],
                 "shell_upair_id": z["shell_upair_id"],
                 "shell_k_within_upair": z["shell_k_within_upair"],
@@ -2123,8 +2101,7 @@ def get_or_build_finite_shell_table(
         shell_pair_id=shell_table["shell_pair_id"],
         shell_alpha_id=shell_table["shell_alpha_id"],
         shell_beta_id=shell_table["shell_beta_id"],
-        shell_hkl=shell_table["shell_hkl"],
-        shell_direction=shell_table["shell_direction"],
+        shell_recip_hkl=recip_hkl_of(shell_table),
         shell_k_rank=shell_table["shell_k_rank"],
         shell_upair_id=shell_table["shell_upair_id"],
         shell_k_within_upair=shell_table["shell_k_within_upair"],

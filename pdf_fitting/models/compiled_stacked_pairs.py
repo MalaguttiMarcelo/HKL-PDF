@@ -79,8 +79,7 @@ class EvaluatedStackedPairs:
     shell_alpha_id: np.ndarray
     shell_beta_id: np.ndarray
 
-    shell_hkl: np.ndarray
-    shell_direction: np.ndarray
+    shell_recip_hkl: np.ndarray
 
     unique_species: List[str]
 
@@ -152,8 +151,7 @@ class CompiledStackedPairTopology:
 
     unique_species: List[str]
 
-    shell_hkl: np.ndarray
-    shell_direction: np.ndarray
+    shell_recip_hkl: np.ndarray
 
     reference_distance: np.ndarray
 
@@ -504,12 +502,8 @@ class CompiledStackedPairTopology:
                 self.shell_beta_id,
                 dtype=np.int16,
             ),
-            shell_hkl=np.asarray(
-                self.shell_hkl,
-                dtype=np.int16,
-            ),
-            shell_direction=np.asarray(
-                self.shell_direction,
+            shell_recip_hkl=np.asarray(
+                self.shell_recip_hkl,
                 dtype=np.int16,
             ),
             unique_species=list(
@@ -2742,16 +2736,7 @@ def compile_stacked_pair_topology(
                 "unique_species"
             ]
         ),
-        shell_hkl=np.zeros(
-            (
-                retained_matrix.shape[
-                    0
-                ],
-                3,
-            ),
-            dtype=np.int16,
-        ),
-        shell_direction=np.zeros(
+        shell_recip_hkl=np.zeros(
             (
                 retained_matrix.shape[
                     0
@@ -2802,7 +2787,7 @@ def compile_stacked_pair_topology(
         reference_parameters
     )
 
-    shell_hkl, shell_direction = (
+    _, shell_recip_hkl = (
         _reference_hkl_and_direction(
             evaluated_reference.shell_cart,
             evaluated_reference.geometry.stacking_lattice_matrix,
@@ -2814,9 +2799,8 @@ def compile_stacked_pair_topology(
         - final_reference_start
     )
 
-    temporary_topology.shell_hkl = shell_hkl
-    temporary_topology.shell_direction = (
-        shell_direction
+    temporary_topology.shell_recip_hkl = (
+        shell_recip_hkl
     )
     temporary_topology.reference_distance = (
         evaluated_reference.shell_distance

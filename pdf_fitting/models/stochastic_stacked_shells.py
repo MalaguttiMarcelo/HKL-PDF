@@ -1218,21 +1218,13 @@ def build_stochastic_ensemble_shell_table(
         dtype=np.float64,
     )
 
-    shell_direction = np.asarray(
+    shell_recip_hkl = np.asarray(
         finite_grouped[
             "direction"
         ],
         dtype=np.int16,
     )
 
-    shell_hkl = np.asarray(
-        finite_hkl[
-            finite_grouped[
-                "first_index"
-            ]
-        ],
-        dtype=np.int16,
-    )
 
     finite_weight = np.asarray(
         finite_grouped[
@@ -1583,11 +1575,8 @@ def build_stochastic_ensemble_shell_table(
         order
     ]
 
-    shell_hkl = shell_hkl[
-        order
-    ]
 
-    shell_direction = shell_direction[
+    shell_recip_hkl = shell_recip_hkl[
         order
     ]
 
@@ -1671,7 +1660,7 @@ def build_stochastic_ensemble_shell_table(
             strain_unique_dirs,
             strain_inv_dirs,
         ) = np.unique(
-            shell_direction.astype(
+            shell_recip_hkl.astype(
                 np.int32,
                 copy=False,
             ),
@@ -1739,8 +1728,7 @@ def build_stochastic_ensemble_shell_table(
         "shell_pair_id": shell_pair_id,
         "shell_alpha_id": shell_alpha_id,
         "shell_beta_id": shell_beta_id,
-        "shell_hkl": shell_hkl,
-        "shell_direction": shell_direction,
+        "shell_recip_hkl": shell_recip_hkl,
         "shell_k_rank": shell_k_rank,
         "shell_upair_id": shell_upair_id,
         "shell_k_within_upair": shell_k_within_upair,
