@@ -1345,6 +1345,20 @@ class FiniteCrystalliteBuilderDialog(
             2
         )
 
+        self.chk_show_shape_edges = QtWidgets.QCheckBox(
+            "Show envelope edges"
+        )
+        self.chk_show_shape_edges.setToolTip(
+            "Draw the sharp edges of the envelope (cylinder rims, prism edges) as black lines."
+        )
+
+        self._shape_color = "#2673f2"
+        self.btn_shape_color = QtWidgets.QPushButton()
+        self.btn_shape_color.setToolTip(
+            "Colour of the crystallite envelope"
+        )
+        self._update_shape_color_button()
+
         self.spin_atom_limit = QtWidgets.QSpinBox()
         self.spin_atom_limit.setRange(
             1000,
@@ -1424,6 +1438,15 @@ class FiniteCrystalliteBuilderDialog(
         display_layout.addRow(
             "Envelope opacity:",
             self.spin_shape_opacity,
+        )
+
+        display_layout.addRow(
+            "Envelope colour:",
+            self.btn_shape_color,
+        )
+
+        display_layout.addRow(
+            self.chk_show_shape_edges
         )
 
         display_layout.addRow(
@@ -3530,6 +3553,13 @@ class FiniteCrystalliteBuilderDialog(
         self.spin_shape_opacity.setValue(
             self.state.shape_opacity
         )
+        self.chk_show_shape_edges.setChecked(
+            bool(self.state.show_shape_edges)
+        )
+        self._shape_color = str(self.state.shape_color or "#2673f2")
+        self._update_shape_color_button()
+        self.preview.set_shape_color(self._shape_color)
+        self.preview.set_shape_edges_enabled(self.chk_show_shape_edges.isChecked())
         self.spin_atom_limit.setValue(
             self.state.all_atom_preview_limit
         )
@@ -3900,10 +3930,15 @@ class FiniteCrystalliteBuilderDialog(
             self.chk_show_shape_surface,
             self.chk_show_shape_axes,
             self.chk_show_atoms,
+            self.chk_show_shape_edges,
         ):
             widget.toggled.connect(
                 self._apply_display_toggles
             )
+
+        self.btn_shape_color.clicked.connect(
+            self._choose_shape_color
+        )
 
         self.spin_shape_opacity.valueChanged.connect(
             self._apply_display_toggles
@@ -9426,6 +9461,8 @@ class FiniteCrystalliteBuilderDialog(
             show_shape_surface=self.chk_show_shape_surface.isChecked(),
             show_shape_axes=self.chk_show_shape_axes.isChecked(),
             shape_opacity=self.spin_shape_opacity.value(),
+            shape_color=str(self._shape_color),
+            show_shape_edges=self.chk_show_shape_edges.isChecked(),
             show_atoms=self.chk_show_atoms.isChecked(),
             show_layer_origins=self.chk_show_layer_origins.isChecked(),
             all_atom_preview_limit=self.spin_atom_limit.value(),
@@ -9897,12 +9934,40 @@ class FiniteCrystalliteBuilderDialog(
         self,
         *_args,
     ) -> None:
+        self.preview.set_shape_color(self._shape_color)
         self.preview.set_display(
             show_atoms=self.chk_show_atoms.isChecked(),
             show_shape_surface=self.chk_show_shape_surface.isChecked(),
             show_shape_axes=self.chk_show_shape_axes.isChecked(),
             shape_opacity=float(self.spin_shape_opacity.value()),
+            show_shape_edges=self.chk_show_shape_edges.isChecked(),
         )
+
+    def _update_shape_color_button(self) -> None:
+        from PySide6 import QtGui
+
+        color = QtGui.QColor(str(self._shape_color))
+        if not color.isValid():
+            color = QtGui.QColor("#2673f2")
+            self._shape_color = color.name()
+        text_color = "black" if color.lightness() > 140 else "white"
+        self.btn_shape_color.setText(color.name())
+        self.btn_shape_color.setStyleSheet(
+            f"QPushButton {{ background-color: {color.name()}; color: {text_color}; }}"
+        )
+
+    def _choose_shape_color(self) -> None:
+        from PySide6 import QtGui
+
+        chosen = QtWidgets.QColorDialog.getColor(
+            QtGui.QColor(str(self._shape_color)),
+            self,
+            "Envelope colour",
+        )
+        if chosen.isValid():
+            self._shape_color = chosen.name()
+            self._update_shape_color_button()
+            self._apply_display_toggles()
 
     def _on_atom_style_changed(
         self,

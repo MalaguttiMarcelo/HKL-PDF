@@ -87,6 +87,8 @@ class FiniteCrystalliteState:
     show_shape_surface: bool = True
     show_shape_axes: bool = True
     shape_opacity: float = 0.18
+    shape_color: str = "#2673f2"
+    show_shape_edges: bool = True
 
     show_atoms: bool = True
     show_layer_origins: bool = True
@@ -408,6 +410,8 @@ class FiniteCrystalliteState:
             "show_shape_surface",
             "show_shape_axes",
             "shape_opacity",
+            "shape_color",
+            "show_shape_edges",
             "show_atoms",
             "show_layer_origins",
             "all_atom_preview_limit",

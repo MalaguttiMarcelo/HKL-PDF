@@ -6,7 +6,7 @@ import numpy as np
 
 from PySide6 import QtWidgets
 
-from vispy import scene
+from vispy import gloo, scene
 from vispy.scene import visuals
 
 from pdf_fitting.models.crystallite_shapes import (
@@ -61,6 +61,102 @@ def color_for_element(element: str) -> Tuple[float, float, float, float]:
         clean_element_symbol(element),
         (0.50, 0.50, 0.50, 1.00),
     )
+
+
+_ENVELOPE_GL_STATE = dict(
+    preset="translucent",
+    depth_test=True,
+    cull_face=False,
+    depth_mask=False,
+)
+
+
+class _EnvelopeMesh(scene.visuals.Mesh):
+    """
+    Translucent envelope drawn without depth writes.
+
+    VisPy applies a visual's GL state before drawing it and never restores
+    it. glClear respects the depth mask, so leaving depth writes off would
+    keep the previous frame's depth buffer: after a rotation the atoms fail
+    the depth test where old atoms were, and the background shows through
+    as "phantom" balls. Depth writes are switched back on after drawing.
+    """
+
+    def draw(self):
+        super().draw()
+        gloo.set_depth_mask(True)
+
+
+def _rgb_from_color(color) -> Tuple[float, float, float]:
+    """'#rrggbb', (r, g, b) in 0..1 or 0..255 -> (r, g, b) in 0..1."""
+    if isinstance(color, str):
+        text = color.strip().lstrip("#")
+        if len(text) == 3:
+            text = "".join(ch * 2 for ch in text)
+        if len(text) != 6:
+            raise ValueError(f"Not a colour: {color!r}")
+        return tuple(int(text[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
+    values = [float(x) for x in list(color)[:3]]
+    if max(values) > 1.0:
+        values = [x / 255.0 for x in values]
+    return tuple(min(1.0, max(0.0, x)) for x in values)
+
+
+def _feature_edge_segments(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    angle_deg: float = 30.0,
+) -> np.ndarray:
+    """
+    Line segments (2 points per edge) along the sharp edges of a mesh.
+
+    An edge is sharp when it has one face only, or when its two faces meet
+    at more than ``angle_deg``. Coincident vertices are merged first, and
+    the face orientation is ignored, so the meshes need no consistent
+    winding. Gives the rims of a cylinder and the 12 edges of a prism, and
+    nothing for a sphere or an ellipsoid.
+    """
+    v = np.asarray(vertices, dtype=np.float64)
+    f = np.asarray(faces, dtype=np.int64)
+    if v.shape[0] == 0 or f.shape[0] == 0:
+        return np.zeros((0, 3), dtype=np.float32)
+    scale = max(float(np.ptp(v, axis=0).max()), 1.0e-9)
+    key = np.round(v / scale * 1.0e6).astype(np.int64)
+    unique_key, inverse = np.unique(key, axis=0, return_inverse=True)
+    inverse = np.asarray(inverse).reshape(-1)
+    merged = np.zeros((unique_key.shape[0], 3), dtype=np.float64)
+    merged[inverse] = v
+    f = inverse[f]
+
+    normals = np.cross(merged[f[:, 1]] - merged[f[:, 0]], merged[f[:, 2]] - merged[f[:, 0]])
+    lengths = np.linalg.norm(normals, axis=1)
+    good = lengths > 1.0e-12 * scale * scale
+    f = f[good]
+    normals = normals[good] / lengths[good, None]
+
+    edge_faces = {}
+    for face_index, (a, b, c) in enumerate(f):
+        for p, q in ((a, b), (b, c), (c, a)):
+            if p == q:
+                continue
+            edge_faces.setdefault((min(p, q), max(p, q)), []).append(face_index)
+
+    cos_limit = np.cos(np.radians(angle_deg))
+    segments = []
+    for (p, q), owners in edge_faces.items():
+        if len(owners) == 1:
+            sharp = True
+        else:
+            sharp = any(
+                abs(float(np.dot(normals[owners[0]], normals[other]))) < cos_limit
+                for other in owners[1:]
+            )
+        if sharp:
+            segments.append(merged[p])
+            segments.append(merged[q])
+    if not segments:
+        return np.zeros((0, 3), dtype=np.float32)
+    return np.asarray(segments, dtype=np.float32)
 
 
 class FiniteCrystallitePreview(QtWidgets.QWidget):
@@ -157,17 +253,34 @@ class FiniteCrystallitePreview(QtWidgets.QWidget):
         )
         self.shape_axis_lines.visible = False
 
-        self.shape_surface = scene.visuals.Mesh(
+        # Envelope: one flat translucent colour (no lighting), drawn after
+        # the opaque atoms and without writing depth. Blending a uniform
+        # colour does not depend on the triangle order, so the faces of
+        # the envelope no longer hide each other or the atoms behind them.
+        self.shape_surface = _EnvelopeMesh(
             parent=self.view.scene,
-            shading="smooth",
+            shading=None,
         )
-
-        self.shape_surface.set_gl_state(
-            "translucent",
-            depth_test=True,
-            cull_face=False,
-        )
+        self.shape_surface.set_gl_state(**_ENVELOPE_GL_STATE)
+        self.shape_surface.order = 10
         self.shape_surface.visible = False
+
+        # Sharp edges of the envelope (cylinder rims, prism edges).
+        self.shape_edges = scene.visuals.Line(
+            parent=self.view.scene,
+            color=(0.0, 0.0, 0.0, 1.0),
+            width=2.0,
+            connect="segments",
+        )
+        self.shape_edges.order = 11
+        self.shape_edges.visible = False
+
+        self._shape_rgb = (0.15, 0.45, 0.95)
+        self._show_shape_edges = True
+        self._last_shape_edge_segments = np.zeros(
+            (0, 3),
+            dtype=np.float32,
+        )
 
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -220,25 +333,56 @@ class FiniteCrystallitePreview(QtWidgets.QWidget):
         show_shape_surface: bool,
         show_shape_axes: bool,
         shape_opacity: float,
+        show_shape_edges: Optional[bool] = None,
     ) -> None:
         """
         Show / hide drawn items without rebuilding anything (instant).
         """
+        if show_shape_edges is not None:
+            self._show_shape_edges = bool(show_shape_edges)
         self.atom_markers.visible = bool(show_atoms)
         self.shape_axis_lines.visible = bool(show_shape_axes) and self._has_shape_axes
         self._set_shape_opacity(shape_opacity)
-        self.shape_surface.visible = bool(show_shape_surface) and self._last_shape_vertices.shape[0] > 0
+        has_shape = self._last_shape_vertices.shape[0] > 0
+        self.shape_surface.visible = bool(show_shape_surface) and has_shape
+        self.shape_edges.visible = (
+            bool(show_shape_surface)
+            and self._show_shape_edges
+            and self._last_shape_edge_segments.shape[0] > 0
+        )
+        self.canvas.update()
+
+    def set_shape_edges_enabled(
+        self,
+        enabled: bool,
+    ) -> None:
+        """Whether the envelope edges are drawn with the envelope."""
+        self._show_shape_edges = bool(enabled)
+        self.shape_edges.visible = (
+            self._show_shape_edges
+            and self.shape_surface.visible
+            and self._last_shape_edge_segments.shape[0] > 0
+        )
+        self.canvas.update()
+
+    def set_shape_color(
+        self,
+        color,
+    ) -> None:
+        """Envelope colour: '#rrggbb' or an (r, g, b) tuple."""
+        self._shape_rgb = _rgb_from_color(color)
+        self._set_shape_opacity(getattr(self, "_shape_alpha", 0.18))
         self.canvas.update()
 
     def _set_shape_opacity(
         self,
         opacity: float,
     ) -> None:
+        self._shape_alpha = max(0.02, min(0.90, float(opacity)))
         faces = getattr(self, "_last_shape_faces", None)
         if faces is None or self._last_shape_vertices.shape[0] == 0:
             return
-        alpha = max(0.02, min(0.90, float(opacity)))
-        color = np.asarray([0.15, 0.45, 0.95, alpha], dtype=np.float32)
+        color = np.asarray([*self._shape_rgb, self._shape_alpha], dtype=np.float32)
         self.shape_surface.set_data(
             vertices=self._last_shape_vertices,
             faces=faces,
@@ -527,6 +671,7 @@ class FiniteCrystallitePreview(QtWidgets.QWidget):
 
         self.transition_lines.visible = False
         self.shape_surface.visible = False
+        self.shape_edges.visible = False
         self.shape_axis_lines.visible = False
 
         self._last_atom_positions = np.zeros(
@@ -545,6 +690,10 @@ class FiniteCrystallitePreview(QtWidgets.QWidget):
         )
 
         self._last_shape_vertices = np.zeros(
+            (0, 3),
+            dtype=np.float32,
+        )
+        self._last_shape_edge_segments = np.zeros(
             (0, 3),
             dtype=np.float32,
         )
@@ -1182,34 +1331,26 @@ class FiniteCrystallitePreview(QtWidgets.QWidget):
             dtype=np.uint32,
         )
 
-        alpha = max(
-            0.02,
-            min(0.90, float(opacity)),
-        )
-
-        color = np.asarray(
-            [0.15, 0.45, 0.95, alpha],
-            dtype=np.float32,
-        )
-
-        face_colors = np.tile(
-            color,
-            (faces.shape[0], 1),
-        )
-
-        self.shape_surface.set_data(
-            vertices=vertices,
-            faces=faces,
-            face_colors=face_colors,
-        )
-
-        self.shape_surface.set_gl_state(
-            "translucent",
-            depth_test=True,
-            cull_face=False,
-        )
-
+        self._set_shape_opacity(opacity)
+        self.shape_surface.set_gl_state(**_ENVELOPE_GL_STATE)
         self.shape_surface.visible = bool(visible)
+
+        self._last_shape_edge_segments = _feature_edge_segments(
+            self._last_shape_vertices,
+            self._last_shape_faces,
+        )
+        if self._last_shape_edge_segments.shape[0] > 0:
+            self.shape_edges.set_data(
+                pos=self._last_shape_edge_segments,
+                color=(0.0, 0.0, 0.0, 1.0),
+                width=2.0,
+                connect="segments",
+            )
+        self.shape_edges.visible = (
+            bool(visible)
+            and self._show_shape_edges
+            and self._last_shape_edge_segments.shape[0] > 0
+        )
 
     @staticmethod
     def _ellipsoid_mesh(
